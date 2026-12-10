@@ -30,6 +30,7 @@ import image/codecs/tga
 import image/codecs/ico
 import image/codecs/qoi
 import image/codecs/j2k
+import image/codecs/jxs
 import image/codecs/heif/heif
 import image/codecs/farbfeld
 import image/codecs/hdr
@@ -340,6 +341,10 @@ proc decodeImageBytes*(data: string, path: string): DynamicImage =
       "AVIF bitstream is not supported (no pure-Nim AV1 decoder)")
   of fmtJp2:
     let r = decodeJp2(buf)
+    if not r.ok: failImg("decode image '" & path & "'", r.err.msg)
+    r.value
+  of fmtJxs:
+    let r = decodeJxs(buf)
     if not r.ok: failImg("decode image '" & path & "'", r.err.msg)
     r.value
 
