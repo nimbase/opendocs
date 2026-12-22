@@ -136,6 +136,27 @@ hyperlinks incl. rels part, defined names with scopes).
   and silent sheet loss is worse); sheet `state` is unmodeled (the
   reader does not parse it; sheets always emit visible).
 
-See `tests/t_xlsx_write.nim` (32/32: W1 cells, W2 extras, W3 styles,
+## W3+ P0 fidelity fixes
+
+- Gradient fills emit from the reader shading variant (geometry plus
+  stop colors at positions 0/1, plus 0.5 for 3-stop variants), so
+  open-edit saves no longer fail on gradient-filled files. Unmatched
+  variants fail loudly at `openXlsxForEdit` time.
+- `cellStyleXfs` masters and `cellStyles` named styles parse and carry
+  through open-edit verbatim (reader: `styles.cellStyleXfs`,
+  `styles.cellStyles`; builder fields `styleCellStyleXfs`,
+  `styleCellStyles`). Fresh builds still seed the single Normal master.
+- Border `diagonalUp`/`diagonalDown`/`outline`, column
+  `outlineLevel`/`collapsed`, and explicit protection values
+  (`locked="0"`/`hidden="0"`) emit instead of being dropped.
+- Custom number formats on open-edit remap builtin-duplicate codes to
+  their builtin ids and collapse duplicate codes; new allocations go
+  above the max claimed id (no `164 + count` collisions).
+- Formula cached kinds survive: `setCellFormulaBool` (`t="b"`) and
+  `setCellFormulaError` (`t="e"`) join `setCellFormulaStr`, and hydration
+  preserves the source `t` for str/bool/error cached values.
+
+See `tests/t_xlsx_write.nim` (40/40: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
-error/shared-formula fidelity, calcChain drop, chartsheet refusal).
+error/shared-formula fidelity, calcChain drop, chartsheet refusal,
+W3+ P0 gradient/named-style/emit fidelity).

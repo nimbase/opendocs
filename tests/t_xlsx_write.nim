@@ -291,6 +291,12 @@ func strToBytes(s: string): seq[byte] =
   if s.len > 0:
     copyMem(addr result[0], unsafeAddr s[0], s.len)
 
+func bytesToStr(b: seq[byte]): string =
+  ## Test-only bytes -> string for zip entry substring checks.
+  result = newString(b.len)
+  if b.len > 0:
+    copyMem(addr result[0], unsafeAddr b[0], b.len)
+
 suite "xlsx writer open-edit":
   test "edit a built file, untouched data survives":
     var doc = newXlsxDoc()
@@ -388,6 +394,148 @@ suite "xlsx writer open-edit":
       doc.setCellStyle("Nope", "A1", idx) # absent sheet
     expect XlsxError:
       doc.setCellStyle("Sheet1", "A1", 99) # bad index
+
+suite "xlsx writer W3+ P0 fidelity":
+  test "gradient fill survives open-edit save":
+    var doc = openXlsxForEdit("tests/fixtures/xlsx/styles_full.xlsx")
+    check doc.styleFills[3].kind == "gradient"
+    let img = doc.saveXlsxBytes() # used to raise in writeStyleFill
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let fl = f.getStyle(2).fill
+    check fl.kind == "gradient"
+    check fl.gradientDegree == 90.0
+    check fl.gradientColors.len == 2
+    let c0 = fl.gradientColors[0].toRgb()
+    check (c0.r, c0.g, c0.b) == (255, 0, 0)
+    let c1 = fl.gradientColors[1].toRgb()
+    check (c1.r, c1.g, c1.b) == (0, 0, 255)
+    check fl.shading == 0
+    let arch = openZipBytes(img)
+    check "gradientFill" in bytesToStr(arch.readEntry("xl/styles.xml"))
+
+  test "unmatched gradient fill fails loudly at open-edit":
+    var w = newZipWriter()
+    w.addFile("_rels/.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""")
+    w.addFile("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>""")
+    w.addFile("xl/_rels/workbook.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>""")
+    w.addFile("xl/worksheets/sheet1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>""")
+    w.addFile("xl/styles.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><gradientFill degree="33"><stop position="0"><color rgb="FFFF0000"/></stop><stop position="1"><color rgb="FF0000FF"/></stop></gradientFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>""")
+    expect XlsxError:
+      discard openXlsxForEditBytes(w.toBytes())
+
+  test "named styles survive open-edit (fixture1)":
+    var doc = openXlsxForEdit("tests/fixtures/xlsx/fixture1.xlsx")
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.styles.cellStyleXfs.len == 20
+    check f.styles.cellStyles.len == 6
+    check f.styles.cellStyles[3].name == "Currency"
+    check f.styles.cellStyles[5].name == "Percent"
+    check f.styles.cellStyles[3].hasBuiltinId
+    check f.styles.cellStyles[3].builtinId == 4
+    let arch = openZipBytes(img)
+    let styles = bytesToStr(arch.readEntry("xl/styles.xml"))
+    check "<cellStyleXfs count=\"20\">" in styles
+    check "<cellStyles count=\"6\">" in styles
+    check "xfId=\"-1\"" notin styles
+
+  test "border diagonal flags and protection survive open-edit":
+    var doc = openXlsxForEdit("tests/fixtures/xlsx/styles_full.xlsx")
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let b = f.getStyle(3).border
+    check b.diagonalUp and b.diagonalDown
+    check b.diagonal.style == "thin"
+    let st = f.getStyle(1)
+    check st.hasProtection
+    check st.protection.locked
+    check not st.protection.hidden
+
+  test "explicit unlocked protection emits locked=0":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "x")
+    let idx = doc.addStyle(XlsxCellStyle(hasProtection: true,
+      protection: XlsxProtection(locked: false, hidden: true)))
+    doc.setCellStyle("Sheet1", "A1", idx)
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    check "locked=\"0\"" in bytesToStr(arch.readEntry("xl/styles.xml"))
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let st = f.getCellStyle("Sheet1", "A1")
+    check st.hasProtection
+    check not st.protection.locked
+    check st.protection.hidden
+
+  test "column outline attrs survive open-edit":
+    var doc = openXlsxForEdit("tests/fixtures/xlsx/cols.xlsx")
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    # sheet1.xml in the source is Geometry (sheetId 4 -> sheet4.xml out).
+    var sheetXml = ""
+    for name in ["xl/worksheets/sheet4.xml", "xl/worksheets/sheet1.xml"]:
+      if arch.findEntry(name) >= 0:
+        sheetXml = bytesToStr(arch.readEntry(name))
+        break
+    check "outlineLevel=\"1\"" in sheetXml
+    check "collapsed=\"1\"" in sheetXml
+
+  test "numFmt allocation stays above open-edit source ids":
+    # Builtin-duplicate custom code (styles_full 164 -> "0.00") remaps
+    # to the builtin id instead of claiming a custom slot.
+    var doc = openXlsxForEdit("tests/fixtures/xlsx/styles_full.xlsx")
+    check not doc.styleNumFmtIds.hasKey("0.00")
+    let f0 = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f0.closeXlsx()
+    check f0.getStyle(1).numFmtId == 2
+    f0.closeXlsx()
+    # Claimed custom ids survive hydration; the next allocation goes
+    # above the max claimed id rather than to 164 + count.
+    var built = newXlsxDoc()
+    built.setCellNum("Sheet1", "A1", 1.5)
+    let i1 = built.addStyle(XlsxCellStyle(numFmtCode: "0.000"))
+    let i2 = built.addStyle(XlsxCellStyle(numFmtCode: "0.0000"))
+    built.setCellStyle("Sheet1", "A1", i1)
+    discard i2
+    var ed = openXlsxForEditBytes(built.saveXlsxBytes())
+    check ed.styleNumFmtIds["0.000"] == 164
+    check ed.styleNumFmtIds["0.0000"] == 165
+    ed.setCellNum("Sheet1", "B1", 2.5)
+    let i3 = ed.addStyle(XlsxCellStyle(numFmtCode: "0.00000"))
+    check ed.styleNumFmtIds["0.00000"] == 166
+    ed.setCellStyle("Sheet1", "B1", i3)
+    let f = openXlsxBytes(ed.saveXlsxBytes())
+    defer: f.closeXlsx()
+    check f.getCellStyle("Sheet1", "B1").numFmtId == 166
+    check f.getCellValue("Sheet1", "B1") == "2.50000"
+    check f.getCellValue("Sheet1", "A1") == "1.500"
+
+  test "formula cached bool/error kinds survive open-edit":
+    var doc = newXlsxDoc()
+    doc.setCellFormulaError("Sheet1", "A1", "1/0", "#DIV/0!")
+    doc.setCellFormulaBool("Sheet1", "A2", "TRUE()", true)
+    doc.setCellFormulaStr("Sheet1", "A3", "CONCAT(A1)", "x")
+    var ed = openXlsxForEditBytes(doc.saveXlsxBytes())
+    let img = ed.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let sheetXml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "t=\"e\"" in sheetXml
+    check "t=\"b\"" in sheetXml
+    check "t=\"str\"" in sheetXml
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getCellType("Sheet1", "A1") == ctyError
+    check f.getCellValue("Sheet1", "A1") == "#DIV/0!"
+    check f.getCellType("Sheet1", "A2") == ctyBool
+    check f.getCellValue("Sheet1", "A3") == "x"
 
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":

@@ -209,12 +209,29 @@ type
     baseColWidth*: int
     hasBaseColWidth*: bool
 
+  XlsxNamedStyle* = object
+    ## One `cellStyles/cellStyle` named-style entry (excelize
+    ## `xlsxCellStyle` parity). Optional attributes carry `has*` flags
+    ## so absence round-trips distinctly from a false/0 value.
+    name*: string
+    xfId*: int ## index into `cellStyleXfs`
+    builtinId*: int
+    hasBuiltinId*: bool
+    iLevel*: int
+    hasILevel*: bool
+    hidden*: bool
+    hasHidden*: bool
+    customBuiltin*: bool
+    hasCustomBuiltin*: bool
+
   XlsxStylesheet* = object
     ## `xl/styles.xml` contents: custom format codes, the full `cellXfs`
     ## record table, font/fill/border tables, and the legacy indexed-
     ## color palette consulted by color resolution.
     numFmts*: Table[int, string] ## custom numFmtId -> format code
+    cellStyleXfs*: seq[XlsxXf] ## `cellStyleXfs/xf` named-style masters
     cellXfs*: seq[XlsxXf] ## `cellXfs/xf` records in file order
+    cellStyles*: seq[XlsxNamedStyle] ## `cellStyles/cellStyle` entries
     fonts*: seq[XlsxFont] ## `fonts/font` records in file order
     fills*: seq[XlsxFill] ## `fills/fill` records in file order
     borders*: seq[XlsxBorder] ## `borders/border` records in file order

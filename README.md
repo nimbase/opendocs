@@ -329,7 +329,7 @@ d.close()
 - [x] XLSX writer W4 (open-edit with carry-through minus calc chain)
 - [x] XLSX Phase D (read-only OLE for `vbaProject.bin`: ole2 reader, VBA listing, extension consistency)
 - [ ] OLE decryption (password-protected workbooks raise a distinct error; ECMA-376 decrypt deferred)
-- [ ] XLSX writer W3+ (styles, open-edit)
+- [x] XLSX writer W3+ P0 (gradient fills, named styles, emit fidelity fixes)
 - [ ] PPTX read + write
 - [x] DOCX high-level builder API (compose documents without touching the model)
 - [x] DOCX accept/reject revisions API

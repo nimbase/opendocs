@@ -16,7 +16,9 @@
 ## defined names), W3 styles (cellXfs dedupe, builtin + custom number
 ## formats, always-on minimal theme), and W4 open-edit
 ## (`openXlsxForEdit` hydrating files into the builder with `rawParts`
-## carry-through minus the calc chain).
+## carry-through minus the calc chain). W3+ P0 adds gradient emit via
+## shading variants, named-style (`cellStyleXfs`/`cellStyles`) carry,
+## and border/col/protection/formula-kind emit fidelity.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -93,6 +95,7 @@ type
       formula*: string
       cachedVal*: string ## "" = no `<v>` (recalc on load)
       cachedIsStr*: bool ## true -> `t="str"`, false -> numeric/no `t`
+      cachedKind*: string ## "", "str", "b", "e"; "" derives from cachedIsStr
     of wckError:
       errText*: string ## `t="e"` body (`#DIV/0!`, ...), verbatim
 
@@ -152,6 +155,8 @@ type
     styleNumFmtIds*: Table[string, int] ## custom code -> id (>= 164)
     styleNumFmtOrder*: seq[string] ## custom codes in allocation order
     styleXfs*: seq[XlsxXf] ## index 0 = default; added styles never dedupe to 0
+    styleCellStyleXfs*: seq[XlsxXf] ## named-style masters (open-edit carry)
+    styleCellStyles*: seq[XlsxNamedStyle] ## named styles (Normal seeded)
     themeRaw*: seq[byte] ## source `xl/theme/theme1.xml` verbatim (W4 fidelity)
     rawParts*: Table[string, seq[byte]] ## unmodeled carry-through (W4)
 
@@ -324,6 +329,10 @@ proc newXlsxDoc*(date1904 = false): XlsxDoc =
   result.styleBorders.add XlsxBorder()
   result.styleXfs.add XlsxXf(numFmtId: 0, fontId: 0, fillId: 0,
     borderId: 0, xfId: 0)
+  result.styleCellStyleXfs.add XlsxXf(numFmtId: 0, fontId: 0, fillId: 0,
+    borderId: 0, xfId: -1)
+  result.styleCellStyles.add XlsxNamedStyle(name: "Normal", xfId: 0,
+    builtinId: 0, hasBuiltinId: true)
 
 proc sheetIndex(doc: XlsxDoc, sheet: string): int =
   let key = sheet.toLowerAscii()
@@ -449,7 +458,33 @@ proc setCellFormulaStr*(doc: var XlsxDoc, sheet, cellRef, formula,
       "formula must not start with '=': " & formula)
   doc.putCell(sheet, cellRef, XlsxWCell(kind: wckFormula,
     formula: formula,
-    cachedVal: truncateUtf16(cached, MaxCellChars), cachedIsStr: true))
+    cachedVal: truncateUtf16(cached, MaxCellChars), cachedIsStr: true,
+    cachedKind: "str"))
+
+proc setCellFormulaBool*(doc: var XlsxDoc, sheet, cellRef,
+    formula: string, cached: bool) =
+  ## Formula with a boolean cached value (`t="b"`).
+  if formula == "":
+    raise newException(XlsxError, "formula is empty")
+  if formula.startsWith("="):
+    raise newException(XlsxError,
+      "formula must not start with '=': " & formula)
+  doc.putCell(sheet, cellRef, XlsxWCell(kind: wckFormula,
+    formula: formula, cachedVal: if cached: "1" else: "0",
+    cachedKind: "b"))
+
+proc setCellFormulaError*(doc: var XlsxDoc, sheet, cellRef,
+    formula, errText: string) =
+  ## Formula with an error cached value (`t="e"`, e.g. `#DIV/0!`).
+  if formula == "":
+    raise newException(XlsxError, "formula is empty")
+  if formula.startsWith("="):
+    raise newException(XlsxError,
+      "formula must not start with '=': " & formula)
+  if errText == "":
+    raise newException(XlsxError, "error text is empty")
+  doc.putCell(sheet, cellRef, XlsxWCell(kind: wckFormula,
+    formula: formula, cachedVal: errText, cachedKind: "e"))
 
 # ------------------------------------------------------- W2: sheet extras
 
@@ -594,12 +629,17 @@ func colorToHex(c: Color): string =
 
 proc numFmtIdFor(doc: var XlsxDoc, code: string): int =
   ## Custom codes allocate ids from 164 up, deduped by code string.
+  ## Allocation stays above every id already claimed (open-edit sources
+  ## may carry sparse custom ids, where `164 + count` could collide).
   if code == "": return 0
   let builtin = builtinNumFmtId(code)
   if builtin >= 0: return builtin
   if doc.styleNumFmtIds.hasKey(code):
     return doc.styleNumFmtIds[code]
-  result = 164 + doc.styleNumFmtOrder.len
+  var maxId = 163
+  for usedId in doc.styleNumFmtIds.values:
+    maxId = max(maxId, usedId)
+  result = maxId + 1
   doc.styleNumFmtIds[code] = result
   doc.styleNumFmtOrder.add code
 
@@ -757,12 +797,14 @@ proc writeCell(e: var XlsxEmit, doc: var XlsxDoc, col, row: int,
     e.elemNode("v", excelFloatStr(cell.dateSerial))
     e.closeTag("c")
   of wckFormula:
-    if cell.cachedIsStr:
-      e.openTag("c", base & xlsxAttr("t", "str"))
+    let ctype = if cell.cachedKind != "": cell.cachedKind
+      elif cell.cachedIsStr: "str" else: ""
+    if ctype != "":
+      e.openTag("c", base & xlsxAttr("t", ctype))
     else:
       e.openTag("c", base)
     e.elemNode("f", cell.formula)
-    if cell.cachedVal != "" or cell.cachedIsStr:
+    if cell.cachedVal != "" or ctype != "":
       e.elemNode("v", cell.cachedVal)
     e.closeTag("c")
   of wckError:
@@ -799,6 +841,9 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
       if c.hidden: attrs.add xlsxAttr("hidden", "1")
       if c.bestFit: attrs.add xlsxAttr("bestFit", "1")
       if c.customWidth: attrs.add xlsxAttr("customWidth", "1")
+      if c.outlineLevel != 0:
+        attrs.add xlsxAttr("outlineLevel", $c.outlineLevel)
+      if c.collapsed: attrs.add xlsxAttr("collapsed", "1")
       e.emptyTag("col", attrs)
     e.closeTag("cols")
   e.openTag("sheetData")
@@ -921,11 +966,39 @@ proc writeStyleFont(e: var XlsxEmit, ft: XlsxFont, isDefault: bool) =
 
 proc writeStyleFill(e: var XlsxEmit, fl: XlsxFill) =
   ## One `fills/fill` element (reader `parseStyleFill` inverse).
-  ## Gradient fills never reach here (`addStyle` rejects them); a
-  ## defensive failure keeps silent degradation impossible.
+  ## Gradients emit from the shading variant geometry plus stop
+  ## colors (positions 0/1, plus 0.5 for 3-stop variants); unmatched
+  ## variants fail loudly here as a defensive check (`addStyle`
+  ## rejects gradient authoring, open-edit rejects unmatched fills
+  ## at hydrate time).
   e.openTag("fill")
   if fl.kind == "gradient":
-    raise newException(XlsxError, "gradient fills are not supported")
+    if fl.shading < 0 or fl.shading >= GradientVariants.len:
+      raise newException(XlsxError,
+        "unsupported gradient fill: unmatched shading variant")
+    let v = GradientVariants[fl.shading]
+    var attrs = ""
+    if v[0] != 0.0: attrs.add xlsxAttr("degree", $v[0])
+    if v[5] != "": attrs.add xlsxAttr("type", v[5])
+    if v[1] != 0.0: attrs.add xlsxAttr("left", $v[1])
+    if v[2] != 0.0: attrs.add xlsxAttr("right", $v[2])
+    if v[3] != 0.0: attrs.add xlsxAttr("top", $v[3])
+    if v[4] != 0.0: attrs.add xlsxAttr("bottom", $v[4])
+    e.openTag("gradientFill", attrs)
+    for i, col in fl.gradientColors:
+      let pos = if v[6] == 3:
+        (if i == 0: 0.0 elif i == 1: 0.5 else: 1.0)
+      else:
+        (if i == 0: 0.0 else: 1.0)
+      e.openTag("stop", xlsxAttr("position", $pos))
+      if col.valid:
+        e.emptyTag("color", xlsxAttr("rgb", colorToHex(col)))
+      else:
+        e.emptyTag("color")
+      e.closeTag("stop")
+    e.closeTag("gradientFill")
+    e.closeTag("fill")
+    return
   var attrs = xlsxAttr("patternType",
     if fl.pattern != "": fl.pattern else: "none")
   e.openTag("patternFill", attrs)
@@ -947,7 +1020,11 @@ proc writeBorderSide(e: var XlsxEmit, tag: string, s: XlsxBorderSide) =
 
 proc writeStyleBorder(e: var XlsxEmit, b: XlsxBorder) =
   ## One `borders/border` element (reader `parseStyleBorder` inverse).
-  e.openTag("border")
+  var attrs = ""
+  if b.diagonalUp: attrs.add xlsxAttr("diagonalUp", "1")
+  if b.diagonalDown: attrs.add xlsxAttr("diagonalDown", "1")
+  if b.outline: attrs.add xlsxAttr("outline", "1")
+  e.openTag("border", attrs)
   e.writeBorderSide("left", b.left)
   e.writeBorderSide("right", b.right)
   e.writeBorderSide("top", b.top)
@@ -974,10 +1051,44 @@ proc writeXfAlignment(e: var XlsxEmit, a: XlsxAlignment) =
   e.emptyTag("alignment", attrs)
 
 proc writeXfProtection(e: var XlsxEmit, p: XlsxProtection) =
-  var attrs = ""
-  if p.hidden: attrs.add xlsxAttr("hidden", "1")
-  if p.locked: attrs.add xlsxAttr("locked", "1")
+  ## Both attrs always emit when a protection record exists: OOXML
+  ## defaults `locked` to true, so omitting it would silently flip an
+  ## explicitly unlocked cell back to locked on round-trip.
+  let attrs = xlsxAttr("hidden", if p.hidden: "1" else: "0") &
+    xlsxAttr("locked", if p.locked: "1" else: "0")
   e.emptyTag("protection", attrs)
+
+proc writeXf(e: var XlsxEmit, xf: XlsxXf) =
+  ## One `xf` element (`cellStyleXfs` and `cellXfs` share the shape).
+  ## Negative ids omit their attribute (reader `optId` convention);
+  ## emitting e.g. `xfId="-1"` would be invalid OOXML.
+  var attrs = xlsxAttr("numFmtId", $xf.numFmtId)
+  if xf.fontId >= 0: attrs.add xlsxAttr("fontId", $xf.fontId)
+  if xf.fillId >= 0: attrs.add xlsxAttr("fillId", $xf.fillId)
+  if xf.borderId >= 0: attrs.add xlsxAttr("borderId", $xf.borderId)
+  if xf.xfId >= 0: attrs.add xlsxAttr("xfId", $xf.xfId)
+  if xf.hasApplyNumberFormat:
+    attrs.add xlsxAttr("applyNumberFormat",
+      if xf.applyNumberFormat: "1" else: "0")
+  if xf.hasApplyFont:
+    attrs.add xlsxAttr("applyFont", if xf.applyFont: "1" else: "0")
+  if xf.hasApplyFill:
+    attrs.add xlsxAttr("applyFill", if xf.applyFill: "1" else: "0")
+  if xf.hasApplyBorder:
+    attrs.add xlsxAttr("applyBorder", if xf.applyBorder: "1" else: "0")
+  if xf.hasApplyAlignment:
+    attrs.add xlsxAttr("applyAlignment",
+      if xf.applyAlignment: "1" else: "0")
+  if xf.hasApplyProtection:
+    attrs.add xlsxAttr("applyProtection",
+      if xf.applyProtection: "1" else: "0")
+  if xf.hasAlignment or xf.hasProtection:
+    e.openTag("xf", attrs)
+    if xf.hasAlignment: e.writeXfAlignment(xf.alignment)
+    if xf.hasProtection: e.writeXfProtection(xf.protection)
+    e.closeTag("xf")
+  else:
+    e.emptyTag("xf", attrs)
 
 proc writeStylesXml(e: var XlsxEmit, doc: XlsxDoc) =
   ## Stylesheet from the builder tables. Style-free saves emit exactly
@@ -1006,45 +1117,31 @@ proc writeStylesXml(e: var XlsxEmit, doc: XlsxDoc) =
   for b in doc.styleBorders:
     e.writeStyleBorder(b)
   e.closeTag("borders")
-  e.openTag("cellStyleXfs", xlsxAttr("count", "1"))
-  e.emptyTag("xf",
-    xlsxAttr("numFmtId", "0") & xlsxAttr("fontId", "0") &
-    xlsxAttr("fillId", "0") & xlsxAttr("borderId", "0"))
+  let masters = if doc.styleCellStyleXfs.len > 0: doc.styleCellStyleXfs
+    else: @[XlsxXf(numFmtId: 0, fontId: 0, fillId: 0, borderId: 0,
+      xfId: -1)]
+  e.openTag("cellStyleXfs", xlsxAttr("count", $masters.len))
+  for xf in masters:
+    e.writeXf(xf)
   e.closeTag("cellStyleXfs")
   e.openTag("cellXfs", xlsxAttr("count", $doc.styleXfs.len))
   for xf in doc.styleXfs:
-    var attrs = xlsxAttr("numFmtId", $xf.numFmtId)
-    if xf.fontId >= 0: attrs.add xlsxAttr("fontId", $xf.fontId)
-    if xf.fillId >= 0: attrs.add xlsxAttr("fillId", $xf.fillId)
-    if xf.borderId >= 0: attrs.add xlsxAttr("borderId", $xf.borderId)
-    attrs.add xlsxAttr("xfId", $xf.xfId)
-    if xf.hasApplyNumberFormat:
-      attrs.add xlsxAttr("applyNumberFormat",
-        if xf.applyNumberFormat: "1" else: "0")
-    if xf.hasApplyFont:
-      attrs.add xlsxAttr("applyFont", if xf.applyFont: "1" else: "0")
-    if xf.hasApplyFill:
-      attrs.add xlsxAttr("applyFill", if xf.applyFill: "1" else: "0")
-    if xf.hasApplyBorder:
-      attrs.add xlsxAttr("applyBorder", if xf.applyBorder: "1" else: "0")
-    if xf.hasApplyAlignment:
-      attrs.add xlsxAttr("applyAlignment",
-        if xf.applyAlignment: "1" else: "0")
-    if xf.hasApplyProtection:
-      attrs.add xlsxAttr("applyProtection",
-        if xf.applyProtection: "1" else: "0")
-    if xf.hasAlignment or xf.hasProtection:
-      e.openTag("xf", attrs)
-      if xf.hasAlignment: e.writeXfAlignment(xf.alignment)
-      if xf.hasProtection: e.writeXfProtection(xf.protection)
-      e.closeTag("xf")
-    else:
-      e.emptyTag("xf", attrs)
+    e.writeXf(xf)
   e.closeTag("cellXfs")
-  e.openTag("cellStyles", xlsxAttr("count", "1"))
-  e.emptyTag("cellStyle",
-    xlsxAttr("name", "Normal") & xlsxAttr("xfId", "0") &
-    xlsxAttr("builtinId", "0"))
+  let namedStyles = if doc.styleCellStyles.len > 0: doc.styleCellStyles
+    else: @[XlsxNamedStyle(name: "Normal", xfId: 0, builtinId: 0,
+      hasBuiltinId: true)]
+  e.openTag("cellStyles", xlsxAttr("count", $namedStyles.len))
+  for ns in namedStyles:
+    var attrs = xlsxAttr("name", ns.name) & xlsxAttr("xfId", $ns.xfId)
+    if ns.hasBuiltinId: attrs.add xlsxAttr("builtinId", $ns.builtinId)
+    if ns.hasILevel: attrs.add xlsxAttr("iLevel", $ns.iLevel)
+    if ns.hasHidden:
+      attrs.add xlsxAttr("hidden", if ns.hidden: "1" else: "0")
+    if ns.hasCustomBuiltin:
+      attrs.add xlsxAttr("customBuiltin",
+        if ns.customBuiltin: "1" else: "0")
+    e.emptyTag("cellStyle", attrs)
   e.closeTag("cellStyles")
   e.closeTag("styleSheet")
 
@@ -1523,9 +1620,14 @@ proc hydrateCell(doc: var XlsxDoc, f: XlsxFile, sheet: string, c: Cell) =
               ": " & err.msg)
         else:
           c.formula.content
-      let isStr = c.cellType == ctyFormula
+      let cachedKind = case c.cellType
+        of ctyFormula: "str"
+        of ctyBool: "b"
+        of ctyError: "e"
+        else: ""
       put XlsxWCell(kind: wckFormula, styleIdx: c.styleIdx,
-        formula: text, cachedVal: c.raw, cachedIsStr: isStr)
+        formula: text, cachedVal: c.raw,
+        cachedIsStr: cachedKind == "str", cachedKind: cachedKind)
     else:
       raise newException(XlsxError,
         "unsupported formula type in " & sheet & "!" & r & ": " &
@@ -1604,15 +1706,55 @@ proc openXlsxForEditBytes*(data: seq[byte],
     result.styleBorders = f.styles.borders
     if result.styleBorders.len == 0:
       result.styleBorders.add XlsxBorder()
-    for id, code in f.styles.numFmts:
-      if builtinNumFmtId(code) < 0:
-        result.styleNumFmtIds[code] = id
-        result.styleNumFmtOrder.add code
-    result.styleNumFmtOrder.sort()
+    # Custom formats: builtin codes remap to their builtin id,
+    # duplicate codes collapse to one id (xf records remapped below),
+    # claimed ids stay stable when free, collisions allocate above max.
+    var numFmtRemap = initTable[int, int]()
+    var claimedIds = initTable[int, bool]()
+    var sourceIds: seq[int] = @[]
+    for id in f.styles.numFmts.keys: sourceIds.add id
+    sourceIds.sort()
+    for id in sourceIds:
+      let code = f.styles.numFmts[id]
+      let builtin = builtinNumFmtId(code)
+      if builtin >= 0:
+        numFmtRemap[id] = builtin
+        continue
+      if result.styleNumFmtIds.hasKey(code):
+        numFmtRemap[id] = result.styleNumFmtIds[code]
+        continue
+      var assigned = id
+      if assigned < 164 or claimedIds.hasKey(assigned):
+        var maxId = 163
+        for usedId in claimedIds.keys: maxId = max(maxId, usedId)
+        assigned = maxId + 1
+      claimedIds[assigned] = true
+      result.styleNumFmtIds[code] = assigned
+      result.styleNumFmtOrder.add code
+      numFmtRemap[id] = assigned
     result.styleXfs = f.styles.cellXfs
     if result.styleXfs.len == 0:
       result.styleXfs.add XlsxXf(numFmtId: 0, fontId: 0, fillId: 0,
         borderId: 0, xfId: 0)
+    for xf in result.styleXfs.mitems:
+      if numFmtRemap.hasKey(xf.numFmtId):
+        xf.numFmtId = numFmtRemap[xf.numFmtId]
+    result.styleCellStyleXfs = f.styles.cellStyleXfs
+    if result.styleCellStyleXfs.len == 0:
+      result.styleCellStyleXfs.add XlsxXf(numFmtId: 0, fontId: 0,
+        fillId: 0, borderId: 0, xfId: -1)
+    result.styleCellStyles = f.styles.cellStyles
+    if result.styleCellStyles.len == 0:
+      result.styleCellStyles.add XlsxNamedStyle(name: "Normal", xfId: 0,
+        builtinId: 0, hasBuiltinId: true)
+    # Gradient fills emit only for known shading variants (the reader
+    # keeps stop colors but not free geometry); reject early and
+    # loudly here rather than failing halfway through a later save.
+    for fl in result.styleFills:
+      if fl.kind == "gradient" and (fl.shading < 0 or
+          fl.shading >= GradientVariants.len):
+        raise newException(XlsxError,
+          "unsupported gradient fill in styles: unmatched shading variant")
     # Sheets (workbook order, ids preserved).
     for name in f.sheetOrder:
       if not f.sheetParts.hasKey(name):

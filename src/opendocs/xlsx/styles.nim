@@ -24,9 +24,9 @@
 ## references raw, while we resolve them (the locked "full support"
 ## decision).
 ##
-## `cellStyleXfs` (named-style masters) is parsed but unused: cell
-## formatting resolves through `cellXfs` only, like excelize's value
-## and style paths.
+## `cellStyleXfs` (named-style masters) and `cellStyles` (named styles)
+## are parsed for open-edit carry-through; cell formatting resolves
+## through `cellXfs` only, like excelize's value and style paths.
 
 const IndexedColorMapping*: array[66, string] = [
   "000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF",
@@ -237,25 +237,30 @@ proc parseFillColor(f: XlsxFile, n: XmlNode): Color =
   if optAttr(n, "auto") in ["1", "true", "on"]: return Color(valid: false)
   resolveColor(f, n)
 
+const GradientVariants* = [(90.0, 0.0, 0.0, 0.0, 0.0, "", 2),
+  (270.0, 0.0, 0.0, 0.0, 0.0, "", 2), (90.0, 0.0, 0.0, 0.0, 0.0, "", 3),
+  (0.0, 0.0, 0.0, 0.0, 0.0, "", 2), (180.0, 0.0, 0.0, 0.0, 0.0, "", 2),
+  (0.0, 0.0, 0.0, 0.0, 0.0, "", 3), (45.0, 0.0, 0.0, 0.0, 0.0, "", 2),
+  (255.0, 0.0, 0.0, 0.0, 0.0, "", 2),
+  (45.0, 0.0, 0.0, 0.0, 0.0, "", 3), (135.0, 0.0, 0.0, 0.0, 0.0, "", 2),
+  (315.0, 0.0, 0.0, 0.0, 0.0, "", 2),
+  (135.0, 0.0, 0.0, 0.0, 0.0, "", 3),
+  (0.0, 0.0, 0.0, 0.0, 0.0, "path", 2),
+  (0.0, 1.0, 1.0, 0.0, 0.0, "path", 2),
+  (0.0, 0.0, 0.0, 1.0, 1.0, "path", 2),
+  (0.0, 1.0, 1.0, 1.0, 1.0, "path", 2),
+  (0.0, 0.5, 0.5, 0.5, 0.5, "path", 2)]
+  ## excelize `styleFillVariants`: (degree, left, right, top, bottom,
+  ## type, stop count) per variant. Shared by the reader (shading
+  ## lookup) and the writer (gradient emit); stop positions are 0 and
+  ## 1 for 2-stop variants, plus 0.5 for 3-stop variants.
+
 proc gradientShading(degree, left, right, top, bottom: float,
     typ: string, stops: int): int =
-  ## excelize `styleFillVariants` order: first variant whose geometry
-  ## matches, -1 when none does. Stops only gate the 2-vs-3-stop choice
-  ## implicitly through the table (positions are not compared).
-  const variants = [(90.0, 0.0, 0.0, 0.0, 0.0, "", 2),
-    (270.0, 0.0, 0.0, 0.0, 0.0, "", 2), (90.0, 0.0, 0.0, 0.0, 0.0, "", 3),
-    (0.0, 0.0, 0.0, 0.0, 0.0, "", 2), (180.0, 0.0, 0.0, 0.0, 0.0, "", 2),
-    (0.0, 0.0, 0.0, 0.0, 0.0, "", 3), (45.0, 0.0, 0.0, 0.0, 0.0, "", 2),
-    (255.0, 0.0, 0.0, 0.0, 0.0, "", 2),
-    (45.0, 0.0, 0.0, 0.0, 0.0, "", 3), (135.0, 0.0, 0.0, 0.0, 0.0, "", 2),
-    (315.0, 0.0, 0.0, 0.0, 0.0, "", 2),
-    (135.0, 0.0, 0.0, 0.0, 0.0, "", 3),
-    (0.0, 0.0, 0.0, 0.0, 0.0, "path", 2),
-    (0.0, 1.0, 1.0, 0.0, 0.0, "path", 2),
-    (0.0, 0.0, 0.0, 1.0, 1.0, "path", 2),
-    (0.0, 1.0, 1.0, 1.0, 1.0, "path", 2),
-    (0.0, 0.5, 0.5, 0.5, 0.5, "path", 2)]
-  for i, v in variants:
+  ## First variant whose geometry matches, -1 when none does. Stops
+  ## only gate the 2-vs-3-stop choice implicitly through the table
+  ## (positions are not compared).
+  for i, v in GradientVariants:
     if degree == v[0] and left == v[1] and right == v[2] and
         top == v[3] and bottom == v[4] and typ == v[5] and stops == v[6]:
       return i
@@ -380,6 +385,32 @@ proc parseXf(x: XmlNode): XlsxXf =
   result.hasProtection = hasP
   result.protection = p
 
+proc parseNamedStyle(n: XmlNode): XlsxNamedStyle =
+  ## One `cellStyles/cellStyle` named-style entry. Optional attributes
+  ## keep their presence flags; malformed integers raise loudly.
+  result.name = optAttr(n, "name")
+  result.xfId = intAttr(n, "xfId", 0)
+  let builtin = optAttr(n, "builtinId")
+  if builtin != "":
+    result.hasBuiltinId = true
+    try: result.builtinId = parseInt(builtin)
+    except ValueError:
+      raise newException(XlsxError, "bad builtinId in styles: " & builtin)
+  let level = optAttr(n, "iLevel")
+  if level != "":
+    result.hasILevel = true
+    try: result.iLevel = parseInt(level)
+    except ValueError:
+      raise newException(XlsxError, "bad iLevel in styles: " & level)
+  let hidden = optAttr(n, "hidden")
+  if hidden != "":
+    result.hasHidden = true
+    result.hidden = hidden in ["1", "true", "on"]
+  let custom = optAttr(n, "customBuiltin")
+  if custom != "":
+    result.hasCustomBuiltin = true
+    result.customBuiltin = custom in ["1", "true", "on"]
+
 # ------------------------------------------------------------------ load
 
 proc loadStyles*(f: XlsxFile) =
@@ -417,10 +448,18 @@ proc loadStyles*(f: XlsxFile) =
   if borders != nil:
     for bn in childElemsL(borders, "border"):
       f.styles.borders.add parseStyleBorder(f, bn)
+  let styleXfs = firstChildL(root, "cellStyleXfs")
+  if styleXfs != nil:
+    for x in childElemsL(styleXfs, "xf"):
+      f.styles.cellStyleXfs.add parseXf(x)
   let xfs = firstChildL(root, "cellXfs")
   if xfs != nil:
     for x in childElemsL(xfs, "xf"):
       f.styles.cellXfs.add parseXf(x)
+  let named = firstChildL(root, "cellStyles")
+  if named != nil:
+    for n in childElemsL(named, "cellStyle"):
+      f.styles.cellStyles.add parseNamedStyle(n)
 
 proc numFmtIdFor*(st: XlsxStylesheet, styleIdx: int): int =
   ## Number-format id for a cell style index, or -1 for the raw-value
