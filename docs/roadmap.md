@@ -52,6 +52,7 @@ Todo:
 - XLSX writer W4i done (sparkline groups read/author with extLst merge)
 - XLSX writer W4j done (minimal pivot table authoring)
 - XLSX writer W4k done (modeled calcChain with dirty-cell filtering)
+- XLSX writer W4l done (minimal line/bar/col/area chart authoring)
 - [x] XLSX Phase D (read-only OLE for `vbaProject.bin`: ole2 reader, VBA listing, extension consistency)
 - [ ] OLE decryption (password-protected workbooks raise a distinct error; ECMA-376 decrypt deferred)
 - PPTX read + write

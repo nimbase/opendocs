@@ -2302,6 +2302,82 @@ suite "xlsx writer W4k calcChain":
     check "fullCalcOnLoad=\"1\"" in bytesToStr(
       arch3.readEntry("xl/workbook.xml"))
 
+suite "xlsx writer W4l charts":
+  test "addChart emits chart part, drawing anchor, rels, override":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "Cat")
+    doc.setCellStr("Sheet1", "B1", "Sales")
+    doc.setCellStr("Sheet1", "A2", "Q1")
+    doc.setCellNum("Sheet1", "B2", 10.0)
+    doc.setCellStr("Sheet1", "A3", "Q2")
+    doc.setCellNum("Sheet1", "B3", 20.0)
+    doc.setCellStr("Sheet1", "A4", "Q3")
+    doc.setCellNum("Sheet1", "B4", 15.0)
+    check doc.addChart("Sheet1", XlsxChart(chartType: "line",
+      title: "Sales by quarter", dataRange: "A1:B4",
+      fromCell: "D1", toCell: "L10", style: 2)) == 1
+    expect XlsxError:
+      discard doc.addChart("Sheet1", XlsxChart(chartType: "bogus",
+        dataRange: "A1:B4", fromCell: "D1", toCell: "L10"))
+    expect XlsxError: # string values are not chartable measures
+      doc.setCellStr("Sheet1", "B5", "text")
+      discard doc.addChart("Sheet1", XlsxChart(chartType: "col",
+        dataRange: "A1:B5", fromCell: "D1", toCell: "L10"))
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let chartXml = bytesToStr(arch.readEntry("xl/charts/chart1.xml"))
+    check "lineChart" in chartXml
+    check "Sales by quarter" in chartXml
+    check "Sheet1!$B$2:$B$4" in chartXml
+    check "Sheet1!$A$2:$A$4" in chartXml
+    check "<c:v>Sales</c:v>" in chartXml
+    check "<c:v>10</c:v>" in chartXml
+    check "<c:style" in chartXml
+    check "<c:legend" in chartXml
+    let drawing = bytesToStr(arch.readEntry("xl/drawings/drawing1.xml"))
+    check "twoCellAnchor" in drawing
+    check "<c:chart" in drawing
+    check "r:id=\"rId1\"" in drawing
+    let drels = bytesToStr(
+      arch.readEntry("xl/drawings/_rels/drawing1.xml.rels"))
+    check "../charts/chart1.xml" in drels
+    check "Id=\"rId1\"" in drels
+    let srels = bytesToStr(
+      arch.readEntry("xl/worksheets/_rels/sheet1.xml.rels"))
+    check "../drawings/drawing1.xml" in srels
+    let cts = bytesToStr(arch.readEntry("[Content_Types].xml"))
+    check "/xl/charts/chart1.xml" in cts
+    check "drawingml.chart+xml" in cts
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getCellValue("Sheet1", "B3") == "20"
+
+  test "chart with picture shares one drawing; col type and legend off":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "Cat")
+    doc.setCellStr("Sheet1", "B1", "Val")
+    doc.setCellStr("Sheet1", "A2", "x")
+    doc.setCellNum("Sheet1", "B2", 1.0)
+    discard doc.addPicture("Sheet1", XlsxPicture(bytes: makePng(1, 1),
+      cell: "D1"))
+    discard doc.addChart("Sheet1", XlsxChart(chartType: "col",
+      dataRange: "A1:B2", fromCell: "D5", toCell: "L12",
+      hasLegend: true, legend: false))
+    let arch = openZipBytes(doc.saveXlsxBytes())
+    let drawing = bytesToStr(arch.readEntry("xl/drawings/drawing1.xml"))
+    check "oneCellAnchor" in drawing
+    check "twoCellAnchor" in drawing
+    let chartXml = bytesToStr(arch.readEntry("xl/charts/chart1.xml"))
+    check "barChart" in chartXml
+    check "val=\"col\"" in chartXml
+    check "<c:legend" notin chartXml
+    check "autoTitleDeleted" in chartXml
+    let drels = bytesToStr(
+      arch.readEntry("xl/drawings/_rels/drawing1.xml.rels"))
+    check "../media/image1.png" in drels
+    check "../charts/chart1.xml" in drels
+    check "Id=\"rId2\"" in drels # chart rel continues media numbering
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

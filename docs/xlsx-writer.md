@@ -452,11 +452,24 @@ instead of dropping:
   forces `fullCalcOnLoad`; unparseable/absent source chains behave
   the same. Fresh builds emit no chain.
 
-See `tests/t_xlsx_write.nim` (93/93: W1 cells, W2 extras, W3 styles,
+## W4l charts
+
+- `addChart(doc, sheet, XlsxChart)` authors line/bar/col/area charts
+  from a same-sheet data range (header row = series names, first
+  column or `categoriesRange` = categories, numeric values required).
+  Returns the chart part number; numbering skips carried chart parts.
+- Emission: `xl/charts/chart<N>.xml` chartSpace with cached
+  series/category values read from current cells at save, two-cell
+  drawing anchors merged into the sheet drawing (shared with
+  pictures), drawing rels, and content-type overrides.
+- Subset: no combo/scatter/pie charts, no per-point formatting, no
+  data labels; title is a single rich-text run.
+
+See `tests/t_xlsx_write.nim` (95/95: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
 P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets,
 W4b array formulas, W4c tables, W4d pictures, W4e comments,
 W4f rich text, W4g insert/delete, W4h threaded comments,
-W4i sparklines, W4j pivots, W4k calcChain).
+W4i sparklines, W4j pivots, W4k calcChain, W4l charts).

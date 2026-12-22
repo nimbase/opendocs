@@ -39,7 +39,7 @@
 ## threaded comments (reader, authoring, persons merge). W4i adds
 ## sparkline groups (reader, authoring, extLst merge). W4j adds
 ## minimal pivot table authoring. W4k models the calc chain with
-## dirty-cell filtering.
+## dirty-cell filtering. W4l adds minimal chart authoring.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -211,6 +211,23 @@ type
     options*: XlsxPivotOptions ## resolved (canonical ranges)
     headers*: seq[string] ## resolved cache field names in order
 
+  XlsxChart* = object
+    ## Chart authoring record (subset of excelize `AddChart`):
+    ## range-sourced series with cached values generated at save.
+    ## `dataRange` first row = series names, first column =
+    ## categories (unless `categoriesRange` overrides), remaining
+    ## columns = numeric values.
+    chartType*: string ## line, bar, col, area
+    title*: string ## "" = no title (autoTitleDeleted)
+    dataRange*: string
+    categoriesRange*: string ## "" = first column of dataRange
+    fromCell*: string ## anchor top-left
+    toCell*: string ## anchor bottom-right (required)
+    style*: int ## chart style id, 0 = omit element
+    hasLegend*: bool
+    legend*: bool
+    chartNum*: int ## assigned `xl/charts/chart<N>.xml` number
+
   XlsxTableColumn* = object
     ## One table column name (authoring input; ids assign in order).
     name*: string
@@ -299,6 +316,7 @@ type
     sparklines*: seq[XlsxSparklineGroup] ## authored sparkline groups
       ## (carried groups stay in preserved extLst; not re-hydrated)
     pivots*: seq[XlsxPivotTable] ## authored pivots on this sheet
+    charts*: seq[XlsxChart] ## authored charts (generated drawing)
     preserved*: seq[XlsxPreservedElement] ## inner-XML carry slots
 
   XlsxWriteOpts* = object
@@ -1841,6 +1859,93 @@ proc removePivotTable*(doc: var XlsxDoc, sheet, name: string): int =
     raise newException(XlsxError, "no such authored pivot table: " & name)
   doc.sheets[idx].pivots = kept
 
+proc nextChartNum(doc: XlsxDoc): int =
+  ## Next free chart part number past authored charts and carried
+  ## chart parts/rel targets.
+  var maxN = 0
+  for s in doc.sheets:
+    for c in s.charts:
+      maxN = max(maxN, c.chartNum)
+  for name in doc.rawParts.keys:
+    if name.startsWith("xl/charts/chart"):
+      maxN = max(maxN, partNumAfter(name, "chart"))
+  for owner, entries in doc.packageRels:
+    discard owner
+    for e in entries:
+      if e.relType.endsWith("/chart"):
+        maxN = max(maxN, partNumAfter(e.target, "chart"))
+  maxN + 1
+
+proc addChart*(doc: var XlsxDoc, sheet: string, ch: XlsxChart): int =
+  ## Author a chart over a same-sheet data range (line/bar/col/area
+  ## subset). Series names come from the header row, categories from
+  ## the first column (or `categoriesRange`), values must be numeric
+  ## or blank. Returns the assigned chart part number.
+  let idx = doc.sheetIndex(sheet)
+  if doc.sheets[idx].isChartSheet:
+    raise newException(XlsxError, "cannot add a chart to a chartsheet")
+  if ch.chartType notin ["line", "bar", "col", "area"]:
+    raise newException(XlsxError, "unknown chart type: " & ch.chartType)
+  let sheetName = doc.sheets[idx].name
+  proc stripQualifier(r: string, what: string): string =
+    let bang = r.rfind('!')
+    if bang < 0: return r
+    var spec = r[0 ..< bang]
+    if spec.startsWith("'") and spec.endsWith("'") and spec.len >= 2:
+      spec = spec[1 ..< spec.len - 1].replace("''", "'")
+    if spec.cmpIgnoreCase(sheetName) != 0:
+      raise newException(XlsxError,
+        what & " must be on the chart sheet: " & r)
+    r[bang + 1 .. ^1]
+  let dataRef = stripQualifier(ch.dataRange, "addChart dataRange")
+  let (dfc, dfr, dlc, dlr) = parseMergeBounds(dataRef, "addChart")
+  if dlc - dfc + 1 < 2:
+    raise newException(XlsxError,
+      "chart data range needs a category column and a value column")
+  if dlr - dfr + 1 < 2:
+    raise newException(XlsxError,
+      "chart data range needs a header row and one data row")
+  var catRef = ""
+  if ch.categoriesRange != "":
+    catRef = stripQualifier(ch.categoriesRange, "addChart categoriesRange")
+    let (cfc, cfr, clc, clr) = parseMergeBounds(catRef, "addChart")
+    discard (cfc, clc)
+    if clr - cfr + 1 != dlr - dfr:
+      raise newException(XlsxError,
+        "chart categories row count must match data rows")
+  discard catRef
+  let (fcCol, fcRow) = splitCellRef(ch.fromCell)
+  let (tcCol, tcRow) = splitCellRef(ch.toCell)
+  if tcCol < fcCol or tcRow < fcRow:
+    raise newException(XlsxError, "chart toCell is above/left of fromCell")
+  for col in dfc + 1 .. dlc:
+    let key = cellKey(col, dfr)
+    if not doc.sheets[idx].cells.hasKey(key) or
+        doc.sheets[idx].cells[key].kind != wckString or
+        doc.sheets[idx].cells[key].strVal == "":
+      raise newException(XlsxError,
+        "chart series header must be a non-empty string: " &
+        joinCellName(col, dfr))
+    for row in dfr + 1 .. dlr:
+      let vkey = cellKey(col, row)
+      if not doc.sheets[idx].cells.hasKey(vkey): continue
+      let cell = doc.sheets[idx].cells[vkey]
+      let bad = (cell.kind == wckString and cell.strVal != "") or
+        cell.kind == wckBool or cell.kind == wckError or
+        (cell.kind == wckFormula and cell.cachedKind == "str") or
+        (cell.kind == wckFormula and cell.cachedKind == "e")
+      if bad:
+        raise newException(XlsxError,
+          "chart values must be numeric: " & joinCellName(col, row))
+  var stored = ch
+  stored.dataRange = canonRefStr(dfc, dfr, dlc, dlr)
+  stored.categoriesRange = catRef
+  stored.fromCell = joinCellName(fcCol, fcRow)
+  stored.toCell = joinCellName(tcCol, tcRow)
+  stored.chartNum = doc.nextChartNum()
+  doc.sheets[idx].charts.add stored
+  stored.chartNum
+
 # ------------------------------------------------------- W3: styles
 
 func builtinNumFmtId(code: string): int =
@@ -3305,7 +3410,8 @@ proc drawingNums(doc: XlsxDoc): Table[string, int] =
         if n > 0: used[n] = true
   var counter = 1
   for s in doc.sheets:
-    if s.pictures.len == 0 or s.isChartSheet: continue
+    if (s.pictures.len == 0 and s.charts.len == 0) or
+        s.isChartSheet: continue
     let (found, _) = carriedDrawingPath(doc, s)
     if found: continue
     while used.hasKey(counter): inc counter
@@ -3379,6 +3485,8 @@ proc drawingBytesOf(s: string): seq[byte] =
   if s.len > 0:
     copyMem(addr result[0], unsafeAddr s[0], s.len)
 
+proc chartAnchorNode(ch: XlsxChart, relId: string): XmlNode ## forward
+
 proc buildDrawingPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
     path: string, data: seq[byte], rels: seq[XlsxRelEntry],
     merged: bool] =
@@ -3422,6 +3530,16 @@ proc buildDrawingPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
     for i, p in s.pictures:
       root.children.add pictureAnchorNode(p, relByMedia[p.mediaNum],
         baseId + i + 1)
+    var relByChart = initTable[int, string]()
+    for ch in s.charts:
+      while true:
+        let cid = "rId" & $counter
+        inc counter
+        if not used.hasKey(cid):
+          used[cid] = true
+          relByChart[ch.chartNum] = cid
+          break
+      root.children.add chartAnchorNode(ch, relByChart[ch.chartNum])
     result.path = mpath
     result.data = drawingBytesOf(xmlDecl & toXml(root))
     result.rels = carried
@@ -3429,6 +3547,10 @@ proc buildDrawingPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
       result.rels.add XlsxRelEntry(id: relByMedia[num],
         target: "../media/image" & $num & "." & mediaExt(num),
         relType: relNs & "/image")
+    for ch in s.charts:
+      result.rels.add XlsxRelEntry(id: relByChart[ch.chartNum],
+        target: "../charts/chart" & $ch.chartNum & ".xml",
+        relType: relNs & "/chart")
     result.merged = true
     return
   let num = drawingNums(doc).getOrDefault(s.name, 1)
@@ -3439,6 +3561,11 @@ proc buildDrawingPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
   var anchors: seq[XmlNode] = @[]
   for i, p in s.pictures:
     anchors.add pictureAnchorNode(p, relByMedia[p.mediaNum], i + 1)
+  var relByChart = initTable[int, string]()
+  for ci, ch in s.charts:
+    let cid = "rId" & $(mediaOrder.len + ci + 1)
+    relByChart[ch.chartNum] = cid
+    anchors.add chartAnchorNode(ch, cid)
   let root = xel("xdr:wsDr", anchors, xattrsOf(@[
     ("xmlns:xdr",
       "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"),
@@ -3448,6 +3575,10 @@ proc buildDrawingPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
     result.rels.add XlsxRelEntry(id: relByMedia[mn],
       target: "../media/image" & $mn & "." & mediaExt(mn),
       relType: relNs & "/image")
+  for ch in s.charts:
+    result.rels.add XlsxRelEntry(id: relByChart[ch.chartNum],
+      target: "../charts/chart" & $ch.chartNum & ".xml",
+      relType: relNs & "/chart")
   result.merged = false
 
 proc sheetUsedRelIds(doc: XlsxDoc, s: XlsxWSheet): Table[string, bool] =
@@ -3986,6 +4117,237 @@ proc pivotRelIds(doc: XlsxDoc, s: XlsxWSheet): seq[string] =
     inc counter
     result.add id
 
+proc quoteSheetName(name: string): string =
+  ## Chart ref sheet quoting (bare when a plain identifier).
+  var plain = name.len > 0 and name[0] in {'A' .. 'Z', 'a' .. 'z', '_'}
+  if plain:
+    for ch in name:
+      if ch notin {'A' .. 'Z', 'a' .. 'z', '0' .. '9', '_', '.'}:
+        plain = false
+        break
+  if plain:
+    try:
+      discard splitCellRef(name)
+      plain = false # looks like a ref: quote it
+    except XlsxError:
+      discard
+  if plain: name
+  else: "'" & name.replace("'", "''") & "'"
+
+proc absRefStr(sheet: string, fc, fr, lc, lr: int): string =
+  ## Absolute chart ref (`Sheet!$B$2:$B$5`).
+  proc cellRef(c, r: int): string = "$" & columnNumberToName(c) & "$" & $r
+  result = quoteSheetName(sheet) & "!" & cellRef(fc, fr)
+  if fc != lc or fr != lr:
+    result.add ":" & cellRef(lc, lr)
+
+proc chartAnchorNode(ch: XlsxChart, relId: string): XmlNode =
+  ## One `xdr:twoCellAnchor` for an authored chart.
+  let (fc, fr) = splitCellRef(ch.fromCell)
+  let (tc, tr) = splitCellRef(ch.toCell)
+  proc corner(tag: string, col, row: int): XmlNode =
+    xel(tag, @[
+      xelText("xdr:col", $(col - 1)),
+      xelText("xdr:colOff", "0"),
+      xelText("xdr:row", $(row - 1)),
+      xelText("xdr:rowOff", "0")])
+  xel("xdr:twoCellAnchor", @[
+    corner("xdr:from", fc, fr),
+    corner("xdr:to", tc, tr),
+    xel("xdr:graphic", @[
+      xel("a:graphicData", @[
+        xel("c:chart", @[], xattrsOf(@[
+          ("xmlns:c",
+            "http://schemas.openxmlformats.org/drawingml/2006/chart"),
+          ("r:id", relId)]))
+        ], xattrsOf(@[
+          ("uri",
+            "http://schemas.openxmlformats.org/drawingml/2006/chart")]))]),
+    xel("xdr:clientData")
+    ])
+
+proc buildChartPart(doc: XlsxDoc, si: int, ch: XlsxChart): seq[byte] =
+  ## `xl/charts/chart<N>.xml` bytes: series caches read from current
+  ## builder cells (headers/categories/values snapshot at save).
+  const chartNs = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+  const mainNs = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+  discard mainNs
+  let sheetName = doc.sheets[si].name
+  let (dfc, dfr, dlc, dlr) = parseMergeBounds(ch.dataRange, "chart")
+  let nRows = dlr - dfr
+  var catCol = dfc
+  var catRow0 = dfr + 1
+  if ch.categoriesRange != "":
+    let (cfc, cfr, _, _) = parseMergeBounds(ch.categoriesRange, "chart")
+    catCol = cfc
+    catRow0 = cfr
+  var catKinds: seq[string] = @[]
+  var catTexts: seq[string] = @[]
+  var allNum = true
+  for i in 0 ..< nRows:
+    let (kind, text) = pivotCellVal(doc, si, catCol, catRow0 + i)
+    catKinds.add kind
+    catTexts.add text
+    if kind != "n" and kind != "m": allNum = false
+  if nRows == 0: allNum = false
+  proc catNode(): XmlNode =
+    if allNum:
+      var pts: seq[XmlNode] = @[]
+      for i in 0 ..< nRows:
+        if catKinds[i] == "m": continue
+        pts.add xel("c:pt", @[xelText("c:v", catTexts[i])],
+          xattrsOf(@[("idx", $i)]))
+      xel("c:numRef", @[
+        xelText("c:f", absRefStr(sheetName, catCol, catRow0,
+          catCol, catRow0 + nRows - 1)),
+        xel("c:numCache", @[
+          xel("c:formatCode", @[XmlNode(kind: xnText, text: "General")]),
+          xel("c:ptCount", @[], xattrsOf(@[("val", $nRows)]))
+          ] & pts)
+        ])
+    else:
+      var pts: seq[XmlNode] = @[]
+      for i in 0 ..< nRows:
+        let t = if catKinds[i] == "b":
+          (if catTexts[i] == "1": "TRUE" else: "FALSE")
+        else: catTexts[i]
+        pts.add xel("c:pt", @[xelText("c:v", t)],
+          xattrsOf(@[("idx", $i)]))
+      xel("c:strRef", @[
+        xelText("c:f", absRefStr(sheetName, catCol, catRow0,
+          catCol, catRow0 + nRows - 1)),
+        xel("c:strCache", @[
+          xel("c:ptCount", @[], xattrsOf(@[("val", $nRows)]))
+          ] & pts)
+        ])
+  let catN = catNode()
+  var serNodes: seq[XmlNode] = @[]
+  var sIdx = 0
+  for col in dfc + 1 .. dlc:
+    let hKey = cellKey(col, dfr)
+    let sName = if doc.sheets[si].cells.hasKey(hKey) and
+        doc.sheets[si].cells[hKey].kind == wckString and
+        doc.sheets[si].cells[hKey].strVal != "":
+      doc.sheets[si].cells[hKey].strVal
+    else:
+      "Series" & $(sIdx + 1)
+    var valPts: seq[XmlNode] = @[]
+    for i in 0 ..< nRows:
+      let (kind, text) = pivotCellVal(doc, si, col, dfr + 1 + i)
+      if kind != "n": continue
+      valPts.add xel("c:pt", @[xelText("c:v", text)],
+        xattrsOf(@[("idx", $i)]))
+    var serChildren: seq[XmlNode] = @[
+      xel("c:idx", @[], xattrsOf(@[("val", $sIdx)])),
+      xel("c:order", @[], xattrsOf(@[("val", $sIdx)])),
+      xel("c:tx", @[
+        xel("c:strRef", @[
+          xelText("c:f", absRefStr(sheetName, col, dfr, col, dfr)),
+          xel("c:strCache", @[
+            xel("c:ptCount", @[], xattrsOf(@[("val", "1")])),
+            xel("c:pt", @[xelText("c:v", sName)],
+              xattrsOf(@[("idx", "0")]))
+            ])
+          ])
+        ]),
+      xel("c:cat", @[catN]),
+      xel("c:val", @[
+        xel("c:numRef", @[
+          xelText("c:f", absRefStr(sheetName, col, dfr + 1, col, dlr)),
+          xel("c:numCache", @[
+            xel("c:formatCode", @[XmlNode(kind: xnText, text: "General")]),
+            xel("c:ptCount", @[], xattrsOf(@[("val", $nRows)]))
+            ] & valPts)
+          ])
+        ])
+      ]
+    if ch.chartType == "line":
+      serChildren.add xel("c:smooth", @[], xattrsOf(@[("val", "0")]))
+    serNodes.add xel("c:ser", serChildren)
+    inc sIdx
+  let chartElemName = case ch.chartType
+    of "bar": "c:barChart"
+    of "col": "c:barChart"
+    of "area": "c:areaChart"
+    else: "c:lineChart"
+  var chartChildren: seq[XmlNode] = @[]
+  if ch.chartType in ["line", "area"]:
+    chartChildren.add xel("c:grouping", @[], xattrsOf(@[("val", "standard")]))
+  elif ch.chartType == "bar":
+    chartChildren.add xel("c:barDir", @[], xattrsOf(@[("val", "bar")]))
+    chartChildren.add xel("c:grouping", @[], xattrsOf(@[("val", "standard")]))
+  else: # col
+    chartChildren.add xel("c:barDir", @[], xattrsOf(@[("val", "col")]))
+    chartChildren.add xel("c:grouping", @[], xattrsOf(@[("val", "standard")]))
+  chartChildren.add xel("c:varyColors", @[], xattrsOf(@[("val", "0")]))
+  for sn in serNodes:
+    chartChildren.add sn
+  chartChildren.add xel("c:axId", @[], xattrsOf(@[("val", "111111111")]))
+  chartChildren.add xel("c:axId", @[], xattrsOf(@[("val", "222222222")]))
+  let plotArea = xel("c:plotArea", @[
+    xel("c:layout"),
+    xel(chartElemName, chartChildren),
+    xel("c:catAx", @[
+      xel("c:axId", @[], xattrsOf(@[("val", "111111111")])),
+      xel("c:scaling", @[
+        xel("c:orientation", @[], xattrsOf(@[("val", "minMax")]))]),
+      xel("c:delete", @[], xattrsOf(@[("val", "0")])),
+      xel("c:axPos", @[], xattrsOf(@[("val", "b")])),
+      xel("c:crossAx", @[], xattrsOf(@[("val", "222222222")]))
+      ]),
+    xel("c:valAx", @[
+      xel("c:axId", @[], xattrsOf(@[("val", "222222222")])),
+      xel("c:scaling", @[
+        xel("c:orientation", @[], xattrsOf(@[("val", "minMax")]))]),
+      xel("c:delete", @[], xattrsOf(@[("val", "0")])),
+      xel("c:axPos", @[], xattrsOf(@[("val", "l")])),
+      xel("c:majorGridlines"),
+      xel("c:crossAx", @[], xattrsOf(@[("val", "111111111")])),
+      xel("c:crossBetween", @[], xattrsOf(@[("val", "between")]))
+      ])
+    ])
+  var chartKids: seq[XmlNode] = @[]
+  if ch.title != "":
+    chartKids.add xel("c:title", @[
+      xel("c:tx", @[
+        xel("c:rich", @[
+          xel("a:bodyPr"),
+          xel("a:lstStyle"),
+          xel("a:p", @[
+            xel("a:pPr", @[xel("a:defRPr")]),
+            xel("a:r", @[
+              xel("a:rPr", @[], xattrsOf(@[("lang", "en-US")])),
+              xelText("a:t", ch.title)
+              ])
+            ])
+          ])
+        ]),
+      xel("c:overlay", @[], xattrsOf(@[("val", "0")]))
+      ])
+  chartKids.add xel("c:autoTitleDeleted", @[],
+    xattrsOf(@[("val", if ch.title != "": "0" else: "1")]))
+  chartKids.add plotArea
+  let showLegend = if ch.hasLegend: ch.legend else: true
+  if showLegend:
+    chartKids.add xel("c:legend", @[
+      xel("c:legendPos", @[], xattrsOf(@[("val", "b")])),
+      xel("c:layout"),
+      xel("c:overlay", @[], xattrsOf(@[("val", "0")]))
+      ])
+  chartKids.add xel("c:plotVisOnly", @[], xattrsOf(@[("val", "1")]))
+  var spaceKids: seq[XmlNode] = @[]
+  if doc.date1904:
+    spaceKids.add xel("c:date1904", @[], xattrsOf(@[("val", "1")]))
+  if ch.style != 0:
+    spaceKids.add xel("c:style", @[], xattrsOf(@[("val", $ch.style)]))
+  spaceKids.add xel("c:chart", chartKids)
+  let root = xel("c:chartSpace", spaceKids, xattrsOf(@[
+    ("xmlns:c", chartNs),
+    ("xmlns:a", "http://schemas.openxmlformats.org/drawingml/2006/main"),
+    ("xmlns:r",
+      "http://schemas.openxmlformats.org/officeDocument/2006/relationships")]))
+  drawingBytesOf(commentsXmlDecl & toXml(root))
+
 proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   let s = doc.sheets[si]
   e.decl()
@@ -4360,7 +4722,7 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
         e.emptyTag("ignoredError", eattrs)
       e.closeTag("ignoredErrors")
   e.writePreserved(s, "smartTags")
-  let drawRid = if s.pictures.len > 0:
+  let drawRid = if s.pictures.len > 0 or s.charts.len > 0:
       let (dfound, _) = carriedDrawingPath(doc, s)
       if dfound: s.drawingRid else: sheetDrawingRelId(doc, s)
     else: s.drawingRid
@@ -4411,7 +4773,8 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
   let kept = sheetKeptRels(doc, s)
   if ext.len == 0 and kept.len == 0 and s.tables.len == 0 and
       s.pictures.len == 0 and s.comments.len == 0 and
-      s.threadedComments.len == 0 and s.pivots.len == 0: return false
+      s.threadedComments.len == 0 and s.pivots.len == 0 and
+      s.charts.len == 0: return false
   e.decl()
   e.openTag("Relationships",
     xlsxAttr("xmlns",
@@ -4437,7 +4800,7 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
       xlsxAttr("Id", pIds[i]) &
       xlsxAttr("Type", relNs & "/pivotTable") &
       xlsxAttr("Target", "../pivotTables/pivotTable" & $p.tableNum & ".xml"))
-  if s.pictures.len > 0:
+  if s.pictures.len > 0 or s.charts.len > 0:
     let (dfound, _) = carriedDrawingPath(doc, s)
     if not dfound:
       let dnum = drawingNums(doc).getOrDefault(s.name, 1)
@@ -5361,6 +5724,12 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
       xlsxAttr("PartName", "/" & personsFullPath(doc)) &
       xlsxAttr("ContentType", "application/vnd.ms-excel.person+xml"))
   for s in doc.sheets:
+    for ch in s.charts:
+      e.emptyTag("Override",
+        xlsxAttr("PartName", "/xl/charts/chart" & $ch.chartNum & ".xml") &
+        xlsxAttr("ContentType",
+          "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"))
+  for s in doc.sheets:
     for p in s.pivots:
       e.emptyTag("Override",
         xlsxAttr("PartName",
@@ -5423,6 +5792,8 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
       modeledParts["xl/worksheets/sheet" & $s.sheetId & ".xml"] = true
     for t in s.tables:
       modeledParts["xl/tables/table" & $t.partNum & ".xml"] = true
+    for ch in s.charts:
+      modeledParts["xl/charts/chart" & $ch.chartNum & ".xml"] = true
     for p in s.pivots:
       modeledParts["xl/pivotCache/pivotCacheDefinition" &
         $p.defNum & ".xml"] = true
@@ -5707,8 +6078,8 @@ proc buildParts(doc: var XlsxDoc, e: var XlsxEmit):
       e.clear()
   for m in doc.authoredMedia:
     result.add ("xl/media/image" & $m.num & "." & m.ext, m.bytes)
-  for s in doc.sheets:
-    if s.pictures.len == 0: continue
+  for si3, s in doc.sheets:
+    if s.pictures.len == 0 and s.charts.len == 0: continue
     if s.drawingRid != "":
       let (dfound, _) = carriedDrawingPath(doc, s)
       if not dfound:
@@ -5734,6 +6105,9 @@ proc buildParts(doc: var XlsxDoc, e: var XlsxEmit):
       built.path[dslash + 1 .. ^1] & ".rels"
     result.add (drelsPath, e.toBytes())
     e.clear()
+    for ch in s.charts:
+      result.add ("xl/charts/chart" & $ch.chartNum & ".xml",
+        buildChartPart(doc, si3, ch))
   for s in doc.sheets:
     if s.comments.len == 0: continue
     let builtC = buildCommentsPart(doc, s)

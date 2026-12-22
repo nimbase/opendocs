@@ -347,6 +347,7 @@ d.close()
 - [x] XLSX writer W4i (sparkline groups read/author with extLst merge)
 - [x] XLSX writer W4j (minimal pivot table authoring)
 - [x] XLSX writer W4k (modeled calcChain with dirty-cell filtering)
+- [x] XLSX writer W4l (minimal line/bar/col/area chart authoring)
 - [ ] PPTX read + write
 - [x] DOCX high-level builder API (compose documents without touching the model)
 - [x] DOCX accept/reject revisions API
