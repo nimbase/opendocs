@@ -800,6 +800,43 @@ type
     text*: string
     done*: bool
 
+  XlsxSparkline* = object
+    ## One `x14:sparkline` (data `f` + location `sqref`).
+    dataRef*: string
+    sqref*: string
+
+  XlsxSparklineGroup* = object
+    ## One `x14:sparklineGroup` (excelize `xlsxX14SparklineGroup` parity).
+    sparkType*: string ## "line", "col", "winloss"; "" = line
+    manualMax*: float
+    hasManualMax*: bool
+    manualMin*: float
+    hasManualMin*: bool
+    lineWeight*: float
+    dateAxis*: bool
+    dateRef*: string ## date-axis range, "" when absent
+    displayEmptyCellsAs*: string
+    markers*: bool
+    high*: bool
+    low*: bool
+    first*: bool
+    last*: bool
+    negative*: bool
+    displayXAxis*: bool
+    displayHidden*: bool
+    minAxisType*: string
+    maxAxisType*: string
+    rightToLeft*: bool
+    seriesColor*: XlsxColorSpec
+    negativeColor*: XlsxColorSpec
+    axisColor*: XlsxColorSpec
+    markersColor*: XlsxColorSpec
+    firstColor*: XlsxColorSpec
+    lastColor*: XlsxColorSpec
+    highColor*: XlsxColorSpec
+    lowColor*: XlsxColorSpec
+    sparklines*: seq[XlsxSparkline]
+
   XlsxSheet* = object
     name*: string
     sheetId*: int
@@ -846,6 +883,7 @@ type
     pictureRid*: string ## `<picture r:id>` (background image)
     tableParts*: seq[string] ## `<tableParts>` r:ids in file order
     hasTableParts*: bool
+    sparklines*: seq[XlsxSparklineGroup] ## parsed x14 sparkline groups
     preserved*: seq[XlsxPreservedElement] ## inner-XML carry slots
     cols*: seq[XlsxCol] ## in file order; last matching range wins
     defaultColWidth*: float

@@ -2070,6 +2070,79 @@ suite "xlsx writer W4h threaded comments":
     check "xmlns:x14" in xml
     check "sparklineGroups" in xml
 
+suite "xlsx writer W4i sparklines":
+  test "addSparklineGroup emits extLst and round-trips":
+    var doc = newXlsxDoc()
+    for i in 1 .. 5:
+      doc.setCellNum("Sheet1", "A" & $i, float(i))
+    doc.addSparklineGroup("Sheet1", XlsxSparklineGroup(
+      sparkType: "line", markers: true, high: true,
+      manualMax: 10.0, hasManualMax: true,
+      seriesColor: rgbColorSpec("FF0000"),
+      sparklines: @[XlsxSparkline(dataRef: "Sheet1!A1:A5", sqref: "B1")]))
+    expect XlsxError:
+      doc.addSparklineGroup("Sheet1", XlsxSparklineGroup(sparkType: "line"))
+    expect XlsxError:
+      doc.addSparklineGroup("Sheet1", XlsxSparklineGroup(sparkType: "bogus",
+        sparklines: @[XlsxSparkline(dataRef: "A1:A2", sqref: "B1")]))
+    expect XlsxError:
+      doc.addSparklineGroup("Sheet1", XlsxSparklineGroup(
+        sparklines: @[XlsxSparkline(dataRef: "bogus", sqref: "B1")]))
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let xml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "xmlns:x14" in xml
+    check "sparklineGroups" in xml
+    check "Sheet1!A1:A5" in xml
+    check "manualMax=\"10.0\"" in xml or "manualMax=\"10\"" in xml
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let groups = f.getSparklines("Sheet1")
+    check groups.len == 1
+    check groups[0].sparkType == "line"
+    check groups[0].markers
+    check groups[0].high
+    check groups[0].hasManualMax
+    check groups[0].manualMax == 10.0
+    check groups[0].seriesColor.kind == "rgb"
+    check groups[0].seriesColor.rgb == "FF0000"
+    check groups[0].sparklines[0].dataRef == "Sheet1!A1:A5"
+    check groups[0].sparklines[0].sqref == "B1"
+    check f.getCellValue("Sheet1", "A3") == "3"
+
+  test "authored groups merge into carried sparkline ext":
+    var w = newZipWriter()
+    w.addFile("_rels/.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""")
+    w.addFile("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>""")
+    w.addFile("xl/_rels/workbook.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""")
+    w.addFile("xl/worksheets/sheet1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><extLst><ext uri="{05C77245-D1A6-4052-BA90-BEAB8FBC5F6F}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:sparklineGroups><x14:sparklineGroup type="line"><x14:sparklines><x14:sparkline><xm:f>Sheet1!A1:A3</xm:f><xm:sqref>C1</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst></worksheet>""")
+    let f0 = openXlsxBytes(w.toBytes())
+    defer: f0.closeXlsx()
+    check f0.getSparklines("Sheet1").len == 1
+    check f0.getSparklines("Sheet1")[0].sparkType == "line"
+    var doc = openXlsxForEditBytes(w.toBytes())
+    doc.addSparklineGroup("Sheet1", XlsxSparklineGroup(sparkType: "col",
+      sparklines: @[XlsxSparkline(dataRef: "Sheet1!A1:A3", sqref: "C2")]))
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let xml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check xml.split("<extLst").len - 1 == 1 # merged, not duplicated
+    check "type=\"line\"" in xml
+    check "type=\"col\"" in xml
+    check "xmlns:x14" in xml
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let groups = f.getSparklines("Sheet1")
+    check groups.len == 2
+    check groups[0].sparkType == "line"
+    check groups[0].sparklines[0].sqref == "C1"
+    check groups[1].sparkType == "col"
+    check groups[1].sparklines[0].sqref == "C2"
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

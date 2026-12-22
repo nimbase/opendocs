@@ -36,7 +36,8 @@
 ## with carried comments/VML merge. W4f preserves rich-text runs
 ## through open-edit and adds `setCellRichText`. W4g adds row/column
 ## insert/delete with structural reference rewriting. W4h adds
-## threaded comments (reader, authoring, persons merge).
+## threaded comments (reader, authoring, persons merge). W4i adds
+## sparkline groups (reader, authoring, extLst merge).
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -256,6 +257,8 @@ type
     pictures*: seq[XlsxPicture] ## authored pictures (generated drawing)
     comments*: seq[XlsxComment] ## authored legacy comments
     threadedComments*: seq[XlsxThreadedComment] ## authored threaded
+    sparklines*: seq[XlsxSparklineGroup] ## authored sparkline groups
+      ## (carried groups stay in preserved extLst; not re-hydrated)
     preserved*: seq[XlsxPreservedElement] ## inner-XML carry slots
 
   XlsxWriteOpts* = object
@@ -1618,6 +1621,37 @@ proc allocPrefixedRelId(used: var Table[string, bool],
 proc sheetThreadedRelId(doc: XlsxDoc, s: XlsxWSheet): string =
   var used = sheetUsedRelIds(doc, s)
   allocPrefixedRelId(used, "rIdTC")
+
+proc addSparklineGroup*(doc: var XlsxDoc, sheet: string,
+    group: XlsxSparklineGroup) =
+  ## Author a sparkline group (excelize `AddSparkline` parity).
+  ## Data/sqref must be bounded ranges (optional sheet qualifier is
+  ## preserved as written); chartsheets fail loudly.
+  let idx = doc.sheetIndex(sheet)
+  if doc.sheets[idx].isChartSheet:
+    raise newException(XlsxError,
+      "cannot add sparklines to a chartsheet")
+  if group.sparkType notin ["", "line", "col", "winloss"]:
+    raise newException(XlsxError,
+      "unknown sparkline type: " & group.sparkType)
+  if group.sparklines.len == 0:
+    raise newException(XlsxError, "sparkline group needs sparklines")
+  proc checkRef(r: string, what: string) =
+    var rr = r
+    let bang = rr.rfind('!')
+    if bang >= 0: rr = rr[bang + 1 .. ^1]
+    discard parseMergeBounds(rr, what)
+  for sp in group.sparklines:
+    if sp.dataRef == "":
+      raise newException(XlsxError, "sparkline data ref is empty")
+    if sp.sqref == "":
+      raise newException(XlsxError, "sparkline sqref is empty")
+    checkRef(sp.dataRef, "addSparklineGroup")
+    for tok in sp.sqref.split(' '):
+      if tok != "": checkRef(tok, "addSparklineGroup")
+  if group.dateRef != "":
+    checkRef(group.dateRef, "addSparklineGroup")
+  doc.sheets[idx].sparklines.add group
 
 # ------------------------------------------------------- W3: styles
 
@@ -3455,6 +3489,104 @@ proc hasCarriedPersonRel(doc: XlsxDoc): bool =
     if e.relType.endsWith("/person"): return true
   false
 
+proc colorSpecNode(tag: string, spec: XlsxColorSpec): XmlNode =
+  ## One color element node from a spec (sparklines emit attrs form).
+  case spec.kind
+  of "rgb":
+    xel(tag, @[], xattrsOf(@[("rgb", spec.rgb)]))
+  of "theme":
+    var attrs = xattrsOf(@[("theme", $spec.theme)])
+    if spec.tint != 0.0: attrs["tint"] = $spec.tint
+    xel(tag, @[], attrs)
+  of "indexed":
+    xel(tag, @[], xattrsOf(@[("indexed", $spec.indexed)]))
+  of "auto":
+    xel(tag, @[], xattrsOf(@[("auto", "1")]))
+  else:
+    raise newException(XlsxError, "unknown color kind: " & spec.kind)
+
+proc sparklineGroupNode(g: XlsxSparklineGroup): XmlNode =
+  ## One `x14:sparklineGroup` element (reader inverse in `sheet.nim`).
+  var attrs = initOrderedTable[string, string]()
+  if g.hasManualMax: attrs["manualMax"] = $g.manualMax
+  if g.hasManualMin: attrs["manualMin"] = $g.manualMin
+  if g.lineWeight != 0.0: attrs["lineWeight"] = $g.lineWeight
+  if g.sparkType != "": attrs["type"] = g.sparkType
+  if g.dateAxis: attrs["dateAxis"] = "1"
+  if g.displayEmptyCellsAs != "":
+    attrs["displayEmptyCellsAs"] = g.displayEmptyCellsAs
+  if g.markers: attrs["markers"] = "1"
+  if g.high: attrs["high"] = "1"
+  if g.low: attrs["low"] = "1"
+  if g.first: attrs["first"] = "1"
+  if g.last: attrs["last"] = "1"
+  if g.negative: attrs["negative"] = "1"
+  if g.displayXAxis: attrs["displayXAxis"] = "1"
+  if g.displayHidden: attrs["displayHidden"] = "1"
+  if g.minAxisType != "": attrs["minAxisType"] = g.minAxisType
+  if g.maxAxisType != "": attrs["maxAxisType"] = g.maxAxisType
+  if g.rightToLeft: attrs["rightToLeft"] = "1"
+  var children: seq[XmlNode] = @[]
+  if g.seriesColor.kind != "":
+    children.add colorSpecNode("x14:colorSeries", g.seriesColor)
+  if g.negativeColor.kind != "":
+    children.add colorSpecNode("x14:colorNegative", g.negativeColor)
+  if g.axisColor.kind != "":
+    children.add colorSpecNode("x14:colorAxis", g.axisColor)
+  if g.markersColor.kind != "":
+    children.add colorSpecNode("x14:colorMarkers", g.markersColor)
+  if g.firstColor.kind != "":
+    children.add colorSpecNode("x14:colorFirst", g.firstColor)
+  if g.lastColor.kind != "":
+    children.add colorSpecNode("x14:colorLast", g.lastColor)
+  if g.highColor.kind != "":
+    children.add colorSpecNode("x14:colorHigh", g.highColor)
+  if g.lowColor.kind != "":
+    children.add colorSpecNode("x14:colorLow", g.lowColor)
+  if g.dateRef != "":
+    children.add xel("x14:dateAxis", @[xelText("xm:f", g.dateRef)])
+  var slNodes: seq[XmlNode] = @[]
+  for sp in g.sparklines:
+    slNodes.add xel("x14:sparkline", @[
+      xelText("xm:f", sp.dataRef), xelText("xm:sqref", sp.sqref)])
+  children.add xel("x14:sparklines", slNodes)
+  xel("x14:sparklineGroup", children, attrs)
+
+const SparklineExtUri = "{05C77245-D1A6-4052-BA90-BEAB8FBC5F6F}"
+
+proc buildSparklineExtLst(s: XlsxWSheet): string =
+  ## Serialized `<extLst>` with authored groups merged into the
+  ## carried sparkline ext when present (other ext children verbatim).
+  var root: XmlNode
+  var carried = ""
+  for p in s.preserved:
+    if p.tag == "extLst":
+      carried = p.xml
+      break
+  var groupsNode: XmlNode = nil
+  if carried != "":
+    root = parsePartXml(drawingBytesOf(carried), "xl/worksheets/extLst")
+    if root == nil or root.kind != xnElement:
+      raise newException(XlsxError, "bad carried extLst")
+    for ext in childElemsL(root, "ext"):
+      if optAttr(ext, "uri") == SparklineExtUri:
+        groupsNode = firstChildL(ext, "sparklineGroups")
+        if groupsNode == nil:
+          groupsNode = xel("x14:sparklineGroups")
+          ext.children.add groupsNode
+        break
+    if groupsNode == nil:
+      groupsNode = xel("x14:sparklineGroups")
+      root.children.add xel("ext", @[groupsNode],
+        xattrsOf(@[("uri", SparklineExtUri)]))
+  else:
+    groupsNode = xel("x14:sparklineGroups")
+    root = xel("extLst", @[xel("ext", @[groupsNode],
+      xattrsOf(@[("uri", SparklineExtUri)]))])
+  for g in s.sparklines:
+    groupsNode.children.add sparklineGroupNode(g)
+  toXml(root)
+
 proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   let s = doc.sheets[si]
   e.decl()
@@ -3471,6 +3603,11 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
     if p.tag == "AlternateContent":
       wsRootAttrs.add xlsxAttr("xmlns:mc",
         "http://schemas.openxmlformats.org/markup-compatibility/2006")
+  if s.sparklines.len > 0 and "xmlns:x14" notin wsRootAttrs:
+    wsRootAttrs.add xlsxAttr("xmlns:x14",
+      "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main")
+    wsRootAttrs.add xlsxAttr("xmlns:xm",
+      "http://schemas.microsoft.com/office/excel/2006/main")
   e.openTag("worksheet", wsRootAttrs)
   if s.hasPr:
     var pattrs = ""
@@ -3858,7 +3995,10 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
       for rid in allRids:
         e.emptyTag("tablePart", xlsxAttr("r:id", rid))
       e.closeTag("tableParts")
-  e.writePreserved(s, "extLst")
+  if s.sparklines.len > 0:
+    e.addRaw(buildSparklineExtLst(s))
+  else:
+    e.writePreserved(s, "extLst")
   e.closeTag("worksheet")
 
 proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,

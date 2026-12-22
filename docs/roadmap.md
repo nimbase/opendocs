@@ -49,6 +49,7 @@ Todo:
 - XLSX writer W4f done (rich-text run preservation and setCellRichText authoring)
 - XLSX writer W4g done (row/column insert/delete with reference rewriting)
 - XLSX writer W4h done (threaded comments read/author with persons merge)
+- XLSX writer W4i done (sparkline groups read/author with extLst merge)
 - [x] XLSX Phase D (read-only OLE for `vbaProject.bin`: ole2 reader, VBA listing, extension consistency)
 - [ ] OLE decryption (password-protected workbooks raise a distinct error; ECMA-376 decrypt deferred)
 - PPTX read + write

@@ -345,6 +345,39 @@ proc parseFilterColumn(n: XmlNode): XlsxFilterColumn =
     result.top10.top = boolAttr(topNode, "top")
     result.top10.val = floatAttr(topNode, "val", 0.0)
 
+proc colorSpecFromX14Color(n: XmlNode): XlsxColorSpec =
+  ## x14 sparkline color element to spec: attrs-on-element form
+  ## (excelize) or DrawingML child form (`a:srgbClr`/`a:schemeClr`).
+  if n == nil: return XlsxColorSpec()
+  if optAttr(n, "rgb") != "" or optAttr(n, "theme") != "" or
+      optAttr(n, "indexed") != "" or optAttr(n, "auto") != "":
+    return parseColorSpec(n)
+  let srgb = firstChildL(n, "srgbClr")
+  if srgb != nil:
+    return XlsxColorSpec(kind: "rgb", rgb: optAttr(srgb, "val"))
+  let scheme = firstChildL(n, "schemeClr")
+  if scheme == nil: return XlsxColorSpec()
+  var spec = XlsxColorSpec(kind: "theme")
+  case optAttr(scheme, "val")
+  of "lt1": spec.theme = 0
+  of "dk1": spec.theme = 1
+  of "lt2": spec.theme = 2
+  of "dk2": spec.theme = 3
+  of "accent1": spec.theme = 4
+  of "accent2": spec.theme = 5
+  of "accent3": spec.theme = 6
+  of "accent4": spec.theme = 7
+  of "accent5": spec.theme = 8
+  of "accent6": spec.theme = 9
+  else: return XlsxColorSpec()
+  let lumOff = firstChildL(scheme, "lumOff")
+  let lumMod = firstChildL(scheme, "lumMod")
+  if lumOff != nil:
+    spec.tint = floatAttr(lumOff, "val", 0.0) / 100000.0
+  elif lumMod != nil:
+    spec.tint = floatAttr(lumMod, "val", 100000.0) / 100000.0 - 1.0
+  spec
+
 proc parseSheet(f: XlsxFile, name: string): XlsxSheet =
   ## Parse and cache one sheet. Chartsheets (non-`worksheet` roots) fail
   ## loudly; chartsheet support is a later phase.
@@ -727,6 +760,54 @@ proc parseSheet(f: XlsxFile, name: string): XlsxSheet =
     if slotNode != nil:
       result.preserved.add XlsxPreservedElement(tag: slot,
         xml: toXml(slotNode))
+  let extLstNode = firstChildL(root, "extLst")
+  if extLstNode != nil:
+    for ext in childElemsL(extLstNode, "ext"):
+      if optAttr(ext, "uri") != "{05C77245-D1A6-4052-BA90-BEAB8FBC5F6F}":
+        continue
+      let groupsNode = firstChildL(ext, "sparklineGroups")
+      if groupsNode == nil: continue
+      for gn in childElemsL(groupsNode, "sparklineGroup"):
+        var g = XlsxSparklineGroup(
+          sparkType: optAttr(gn, "type"),
+          lineWeight: floatAttr(gn, "lineWeight", 0.0),
+          dateAxis: boolAttr(gn, "dateAxis"),
+          displayEmptyCellsAs: optAttr(gn, "displayEmptyCellsAs"),
+          markers: boolAttr(gn, "markers"), high: boolAttr(gn, "high"),
+          low: boolAttr(gn, "low"), first: boolAttr(gn, "first"),
+          last: boolAttr(gn, "last"), negative: boolAttr(gn, "negative"),
+          displayXAxis: boolAttr(gn, "displayXAxis"),
+          displayHidden: boolAttr(gn, "displayHidden"),
+          minAxisType: optAttr(gn, "minAxisType"),
+          maxAxisType: optAttr(gn, "maxAxisType"),
+          rightToLeft: boolAttr(gn, "rightToLeft"))
+        if optAttr(gn, "manualMax") != "":
+          g.hasManualMax = true
+          g.manualMax = floatAttr(gn, "manualMax", 0.0)
+        if optAttr(gn, "manualMin") != "":
+          g.hasManualMin = true
+          g.manualMin = floatAttr(gn, "manualMin", 0.0)
+        g.seriesColor = colorSpecFromX14Color(
+          firstChildL(gn, "colorSeries"))
+        g.negativeColor = colorSpecFromX14Color(
+          firstChildL(gn, "colorNegative"))
+        g.axisColor = colorSpecFromX14Color(firstChildL(gn, "colorAxis"))
+        g.markersColor = colorSpecFromX14Color(
+          firstChildL(gn, "colorMarkers"))
+        g.firstColor = colorSpecFromX14Color(firstChildL(gn, "colorFirst"))
+        g.lastColor = colorSpecFromX14Color(firstChildL(gn, "colorLast"))
+        g.highColor = colorSpecFromX14Color(firstChildL(gn, "colorHigh"))
+        g.lowColor = colorSpecFromX14Color(firstChildL(gn, "colorLow"))
+        let daNode = firstChildL(gn, "dateAxis")
+        if daNode != nil:
+          g.dateRef = childText(firstChildL(daNode, "f"))
+        let slNode = firstChildL(gn, "sparklines")
+        if slNode != nil:
+          for sn in childElemsL(slNode, "sparkline"):
+            g.sparklines.add XlsxSparkline(
+              dataRef: childText(firstChildL(sn, "f")),
+              sqref: childText(firstChildL(sn, "sqref")))
+        result.sparklines.add g
 
 proc getSheet*(f: XlsxFile, name: string): XlsxSheet =
   ## Parsed sheet by (any-case) name, cached after first parse.
@@ -924,6 +1005,10 @@ proc getThreadedComments*(f: XlsxFile,
       author: byId.getOrDefault(pid),
       text: deepText(firstChildL(cn, "text")),
       done: boolAttr(cn, "done"))
+
+proc getSparklines*(f: XlsxFile, sheet: string): seq[XlsxSparklineGroup] =
+  ## Sparkline groups parsed from the sheet `extLst` (x14), in file order.
+  getSheet(f, sheet).sparklines
 
 proc getComments*(f: XlsxFile, sheet: string): seq[XlsxCommentInfo] =
   ## Legacy comments for a sheet via its `/comments` relationship.

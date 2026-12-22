@@ -411,10 +411,24 @@ instead of dropping:
   declarations when preserved extLst/AlternateContent content is
   present.
 
-See `tests/t_xlsx_write.nim` (88/88: W1 cells, W2 extras, W3 styles,
+## W4i sparklines
+
+- Reader: `getSparklines(f, sheet)` parses x14 sparkline groups from
+  the sheet `extLst` (attrs, colors in attrs or DrawingML child form,
+  date-axis ref, sparkline f/sqref pairs).
+- Authoring: `addSparklineGroup(doc, sheet, XlsxSparklineGroup)`
+  appends groups merged into the carried sparkline ext (single
+  `extLst`, carried groups verbatim); worksheet roots gain
+  `xmlns:x14`/`xmlns:xm` declarations when sparklines are present.
+  Builder `sparklines` holds authored-new groups only; carried groups
+  read through `getSparklines` on the source and ride in preserved
+  `extLst`.
+
+See `tests/t_xlsx_write.nim` (90/90: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
 P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets,
 W4b array formulas, W4c tables, W4d pictures, W4e comments,
-W4f rich text, W4g insert/delete, W4h threaded comments).
+W4f rich text, W4g insert/delete, W4h threaded comments,
+W4i sparklines).
