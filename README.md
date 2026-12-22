@@ -342,6 +342,7 @@ d.close()
 - [x] XLSX writer W4d (picture authoring with carried-drawing merge)
 - [x] XLSX writer W4e (legacy comment authoring with carried merge, getComments reader)
 - [x] XLSX writer W4f (rich-text run preservation and setCellRichText authoring)
+- [x] XLSX writer W4g (row/column insert/delete with reference rewriting)
 - [ ] PPTX read + write
 - [x] DOCX high-level builder API (compose documents without touching the model)
 - [x] DOCX accept/reject revisions API

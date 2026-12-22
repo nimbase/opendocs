@@ -1856,6 +1856,105 @@ suite "xlsx writer W4f rich text":
     let c = run.font.color.toRgb()
     check (c.r, c.g, c.b) == (0xA2, 0xB8, 0xE2)
 
+suite "xlsx writer W4g insert/delete":
+  test "insertRows shifts cells, formulas, merges, defined names":
+    var doc = newXlsxDoc()
+    doc.addSheet("Second")
+    doc.setCellNum("Sheet1", "A1", 10.0)
+    doc.setCellNum("Sheet1", "B2", 5.0)
+    doc.setCellFormulaValue("Sheet1", "A3", "A1+B$2+$B2", 15.0)
+    doc.setCellNum("Second", "B1", 7.0)
+    doc.setCellFormulaValue("Second", "A1", "Sheet1!A3+B1", 0.0)
+    doc.addDefinedName("MyRef", "Sheet1!$A$3")
+    doc.addMerge("Sheet1", "A5:B6")
+    doc.addMerge("Sheet1", "D1:E4")
+    doc.insertRows("Sheet1", 2, 1)
+    let f = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f.closeXlsx()
+    check f.getCellValue("Sheet1", "A1") == "10"
+    check f.getCellValue("Sheet1", "B3") == "5"
+    check f.getCellFormula("Sheet1", "A4") == "A1+B$3+$B3"
+    check f.getCellFormula("Second", "A1") == "Sheet1!A4+B1"
+    check f.isMerged("Sheet1", "B7")
+    check f.isMerged("Sheet1", "E5") # spanning merge expanded
+    let names = f.getDefinedNames()
+    check names.len == 1
+    check names[0].refersTo == "Sheet1!$A$4"
+
+  test "deleteRows drops band, shrinks ranges, refs become #REF!":
+    var doc = newXlsxDoc()
+    doc.setCellNum("Sheet1", "A1", 1.0)
+    doc.setCellNum("Sheet1", "A2", 2.0)
+    doc.setCellNum("Sheet1", "A3", 3.0)
+    doc.setCellFormulaValue("Sheet1", "A4", "A1+A2", 4.0)
+    doc.setCellFormulaValue("Sheet1", "A5", "SUM(A1:A4)", 10.0)
+    doc.addMerge("Sheet1", "C1:D4")
+    doc.addMerge("Sheet1", "F2:G2")
+    doc.deleteRows("Sheet1", 2, 1)
+    let f = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f.closeXlsx()
+    check f.getCellValue("Sheet1", "A1") == "1"
+    check f.getCellValue("Sheet1", "A2") == "3" # old A3 shifted up
+    check f.getCellFormula("Sheet1", "A3") == "A1+#REF!"
+    check f.getCellFormula("Sheet1", "A4") == "SUM(A1:A3)"
+    check f.isMerged("Sheet1", "D3")
+    check not f.isMerged("Sheet1", "D4")
+    check f.getMergeCells("Sheet1").len == 1
+
+  test "insertCols and deleteCols shift cells and formulas":
+    var doc = newXlsxDoc()
+    doc.setCellNum("Sheet1", "C1", 9.0)
+    doc.setCellFormulaValue("Sheet1", "D1", "B1+C1", 9.0)
+    doc.insertCols("Sheet1", 2, 1)
+    let f = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f.closeXlsx()
+    check f.getCellValue("Sheet1", "D1") == "9"
+    check f.getCellFormula("Sheet1", "E1") == "C1+D1"
+    var doc2 = newXlsxDoc()
+    doc2.setCellNum("Sheet1", "C1", 9.0)
+    doc2.deleteCols("Sheet1", 2, 1)
+    let g = openXlsxBytes(doc2.saveXlsxBytes())
+    defer: g.closeXlsx()
+    check g.getCellValue("Sheet1", "B1") == "9"
+    check g.getCellValue("Sheet1", "C1") == ""
+
+  test "insert/delete validation fails loudly":
+    var doc = newXlsxDoc()
+    doc.setCellInt("Sheet1", "A1", 1)
+    expect XlsxError:
+      doc.insertRows("Sheet1", 0, 1)
+    expect XlsxError:
+      doc.insertRows("Sheet1", 1, 0)
+    expect XlsxError:
+      doc.deleteRows("Sheet1", XlsxMaxRows, 2)
+    expect XlsxError:
+      doc.insertRows("Nope", 1, 1)
+    var big = newXlsxDoc()
+    big.setCellInt("Sheet1", "A1048576", 1)
+    expect XlsxError:
+      big.insertRows("Sheet1", 1, 1) # would push past the grid
+    var chart = newXlsxDoc()
+    chart.sheets[0].isChartSheet = true
+    expect XlsxError:
+      chart.insertRows("Sheet1", 1, 1)
+
+  test "CF sqref and hyperlink refs shift with rows":
+    var doc = newXlsxDoc()
+    doc.setCellNum("Sheet1", "A3", 1.0)
+    doc.setCellStr("Sheet1", "A4", "link")
+    let dxf = doc.newConditionalStyle(XlsxCellStyle(numFmtCode: "0.00"))
+    doc.addConditionalFormat("Sheet1", "A3:A5", @[
+      XlsxCfRule(cfType: "cellIs", dxfId: dxf, operator: "greaterThan",
+        formulas: @["0"])])
+    doc.addHyperlink("Sheet1", "A4", "https://example.com")
+    doc.insertRows("Sheet1", 2, 1)
+    let f = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f.closeXlsx()
+    check f.getConditionalFormats("Sheet1")[0].sqref == "A4:A6"
+    let (found, _) = f.getCellHyperlink("Sheet1", "A5")
+    check found
+    check f.getCellValue("Sheet1", "A4") == "1"
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

@@ -34,7 +34,8 @@
 ## W4c adds table (ListObject) authoring. W4d adds picture authoring
 ## with carried-drawing merge. W4e adds legacy comment authoring
 ## with carried comments/VML merge. W4f preserves rich-text runs
-## through open-edit and adds `setCellRichText`.
+## through open-edit and adds `setCellRichText`. W4g adds row/column
+## insert/delete with structural reference rewriting.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -1980,6 +1981,563 @@ proc moveSheet*(doc: var XlsxDoc, sheet: string, newIndex: int) =
     for i, s in doc.sheets.mpairs:
       if s.views.len > 0:
         s.views[0].tabSelected = i == doc.bookViews[0].activeTab
+
+# ------------------------------------------------------- W4g: insert/delete
+
+proc shiftAxisBounds(start, last, atPos, count: int, deleting: bool): tuple[
+    keep: bool, first, last: int] =
+  ## Shift one axis interval [start, last] for insert/delete at `atPos`.
+  ## Insert: at/inside the interval expands or moves it down. Delete:
+  ## overlap shrinks it; fully inside the deleted band drops it.
+  if not deleting:
+    if start >= atPos: return (true, start + count, last + count)
+    if last >= atPos: return (true, start, last + count)
+    return (true, start, last)
+  let bandEnd = atPos + count - 1
+  if last < atPos: return (true, start, last)
+  if start > bandEnd: return (true, start - count, last - count)
+  let overlap = min(last, bandEnd) - max(start, atPos) + 1
+  let nf = if start < atPos: start else: atPos
+  let nl = last - overlap
+  (nl >= nf, nf, nl)
+
+proc canonRefStr(fc, fr, lc, lr: int): string =
+  let a = joinCellName(fc, fr)
+  if fc == lc and fr == lr: a else: a & ":" & joinCellName(lc, lr)
+
+proc adjustAxisPos(pos, atPos, count: int, deleting: bool,
+    partIdx: int): tuple[ok: bool, val: int] =
+  ## One endpoint position under insert/delete. Delete clamps range
+  ## endpoints (start -> band start, end -> band start - 1); single
+  ## cells inside the band report not-ok (callers emit #REF!/drop).
+  if not deleting:
+    return (true, if pos >= atPos: pos + count else: pos)
+  let bandEnd = atPos + count - 1
+  if pos < atPos: return (true, pos)
+  if pos > bandEnd: return (true, pos - count)
+  if partIdx == 0: return (true, atPos)
+  if partIdx == 1: return (true, atPos - 1)
+  (false, pos)
+
+proc shiftRefPart(part: string, axisRow: bool, atPos, count: int,
+    deleting: bool, partIdx: int): tuple[ok: bool, text: string,
+    col, row: int] =
+  ## Shift one `A1`-style part (cell, whole-col, or whole-row) along
+  ## one axis. Unparseable parts pass through unchanged. `col`/`row`
+  ## are -1 when the part has no such component.
+  result = (true, part, -1, -1)
+  var i = 0
+  var absCol = false
+  if i < part.len and part[i] == '$':
+    absCol = true
+    inc i
+  let colStart = i
+  while i < part.len and part[i] in {'A' .. 'Z', 'a' .. 'z'}:
+    inc i
+  let letters = part[colStart ..< i]
+  var absRow = false
+  if i < part.len and part[i] == '$':
+    absRow = true
+    inc i
+  let rowStart = i
+  while i < part.len and part[i] in {'0' .. '9'}:
+    inc i
+  if i != part.len: return
+  let digits = part[rowStart ..< i]
+  if letters == "" and digits == "":
+    return
+  if letters != "" and digits == "":
+    # Whole-column part: only column ops apply.
+    if axisRow: return
+    var cn = 0
+    try: cn = columnNameToNumber(letters)
+    except XlsxError: return
+    if cn < 1 or cn > XlsxMaxCols: return
+    let (ok, val) = adjustAxisPos(cn, atPos, count, deleting, partIdx)
+    if not ok or val < 1 or val > XlsxMaxCols:
+      return (false, "", cn, -1)
+    result.text = (if absCol: "$" else: "") & columnNumberToName(val)
+    result.col = val
+    return
+  if letters == "" and digits != "":
+    # Whole-row part: only row ops apply.
+    if not axisRow: return
+    var rn = 0
+    try: rn = parseInt(digits)
+    except ValueError: return
+    if rn < 1 or rn > XlsxMaxRows: return
+    let (ok, val) = adjustAxisPos(rn, atPos, count, deleting, partIdx)
+    if not ok or val < 1 or val > XlsxMaxRows:
+      return (false, "", -1, rn)
+    result.text = (if absRow: "$" else: "") & $val
+    result.row = val
+    return
+  var cn = 0
+  var rn = 0
+  try:
+    cn = columnNameToNumber(letters)
+    rn = parseInt(digits)
+  except XlsxError:
+    return
+  except ValueError:
+    return
+  if cn < 1 or cn > XlsxMaxCols or rn < 1 or rn > XlsxMaxRows:
+    return
+  var newCol = cn
+  var newRow = rn
+  if axisRow:
+    let (ok, val) = adjustAxisPos(rn, atPos, count, deleting, partIdx)
+    if not ok or val < 1 or val > XlsxMaxRows:
+      return (false, "", cn, rn)
+    newRow = val
+  else:
+    let (ok, val) = adjustAxisPos(cn, atPos, count, deleting, partIdx)
+    if not ok or val < 1 or val > XlsxMaxCols:
+      return (false, "", cn, rn)
+    newCol = val
+  result.text = (if absCol: "$" else: "") & columnNumberToName(newCol) &
+    (if absRow: "$" else: "") & $newRow
+  result.col = newCol
+  result.row = newRow
+
+proc shiftRefTokenText(token, targetSheet, ownSheet: string,
+    axisRow: bool, atPos, count: int, deleting: bool): string =
+  ## Shift one formula range token if it addresses `targetSheet`
+  ## (qualified) or the cell's own sheet (unqualified). Returns the
+  ## token unchanged for other sheets / unparseable shapes, and
+  ## `#REF!` when the referenced cell/range is deleted or overflows.
+  let bang = token.rfind('!')
+  var applies = false
+  var prefix = ""
+  var refPart = token
+  if bang >= 0:
+    let specRaw = token[0 ..< bang]
+    refPart = token[bang + 1 .. ^1]
+    prefix = specRaw & "!"
+    var spec = specRaw
+    if spec.startsWith("'") and spec.endsWith("'") and spec.len >= 2:
+      spec = spec[1 ..< spec.len - 1].replace("''", "'")
+    for nm in spec.split(':'):
+      if nm.cmpIgnoreCase(targetSheet) == 0:
+        applies = true
+        break
+  else:
+    applies = ownSheet != "" and
+      ownSheet.cmpIgnoreCase(targetSheet) == 0
+  if not applies: return token
+  let parts = refPart.split(':')
+  if parts.len > 2: return token
+  var texts: seq[string] = @[]
+  var axisVals: seq[int] = @[]
+  for pi, part in parts:
+    let partIdx = if parts.len > 1: pi else: -1
+    let (ok, text, col, row) = shiftRefPart(part, axisRow, atPos,
+      count, deleting, partIdx)
+    if not ok: return "#REF!"
+    texts.add text
+    axisVals.add(if axisRow: row else: col)
+  if parts.len == 2 and axisVals[0] >= 0 and axisVals[1] >= 0 and
+      axisVals[0] > axisVals[1]:
+    return "#REF!"
+  prefix & texts.join(":")
+
+proc shiftFormulaRefs(text, targetSheet, ownSheet: string, axisRow: bool,
+    atPos, count: int, deleting: bool): string =
+  ## Rewrite cell references in a formula for a structural edit.
+  ## Re-renders through the efp tokenizer (quote normalization of the
+  ## shared-formula path applies).
+  if text == "": return ""
+  var toks = parseFormulaToks(text)
+  for t in toks.mitems:
+    if t.kind == ftkOperand and t.sub == ftsRange:
+      let nt = shiftRefTokenText(t.text, targetSheet, ownSheet, axisRow,
+        atPos, count, deleting)
+      if nt == "#REF!":
+        t.sub = ftsError
+        t.text = "#REF!"
+      else:
+        t.text = nt
+  renderFormulaToks(toks)
+
+proc shiftSqrefList(sqref, axisRowStr, targetSheet: string,
+    axisRow: bool, atPos, count: int, deleting: bool): string =
+  ## Shift a space-separated sqref list; tokens fully in a deleted
+  ## band drop out. Unparseable tokens (whole-col/row refs, names)
+  ## pass through verbatim. `axisRowStr` unused (kept for symmetry).
+  discard axisRowStr
+  discard targetSheet
+  var kept: seq[string] = @[]
+  for tok in sqref.split(' '):
+    if tok == "": continue
+    try:
+      let (fc, fr, lc, lr) = parseMergeBounds(tok, "sqref")
+      var nfc, nfr, nlc, nlr: int
+      var keep: bool
+      if axisRow:
+        let (k1, a1, a2) = shiftAxisBounds(fr, lr, atPos, count, deleting)
+        keep = k1
+        nfr = a1
+        nlr = a2
+        nfc = fc
+        nlc = lc
+      else:
+        let (k1, a1, a2) = shiftAxisBounds(fc, lc, atPos, count, deleting)
+        keep = k1
+        nfc = a1
+        nlc = a2
+        nfr = fr
+        nlr = lr
+      if keep:
+        kept.add canonRefStr(nfc, nfr, nlc, nlr)
+    except XlsxError:
+      kept.add tok
+  kept.join(" ")
+
+proc shiftLocationStr(loc, targetSheet: string, axisRow: bool,
+    atPos, count: int, deleting: bool): string =
+  ## Shift the ref part of an internal hyperlink location pointing at
+  ## `targetSheet`; other locations pass through. Deleted targets
+  ## become `#REF!`.
+  var bang = -1
+  if loc.startsWith("'"):
+    let close = loc.find("'!", 1)
+    if close >= 0: bang = close + 1
+  if bang < 0:
+    bang = loc.rfind('!')
+  if bang < 0: return loc
+  var spec = loc[0 ..< bang]
+  if spec.startsWith("'") and spec.endsWith("'") and spec.len >= 2:
+    spec = spec[1 ..< spec.len - 1].replace("''", "'")
+  if spec.cmpIgnoreCase(targetSheet) != 0: return loc
+  let (ok, text, _, _) = shiftRefPart(loc[bang + 1 .. ^1], axisRow,
+    atPos, count, deleting, -1)
+  if not ok: return "#REF!"
+  loc[0 .. bang] & text
+
+proc shiftIntTable[T](t: Table[int, T], atPos, count: int,
+    deleting: bool): Table[int, T] =
+  ## Shift/drop row-keyed table entries for one structural edit.
+  result = initTable[int, T]()
+  let bandEnd = atPos + count - 1
+  for k, v in t.pairs:
+    if deleting:
+      if k >= atPos and k <= bandEnd: continue
+      result[if k > bandEnd: k - count else: k] = v
+    else:
+      result[if k >= atPos: k + count else: k] = v
+
+proc shiftBreakList(brks: seq[XlsxBrk], atPos, count: int,
+    deleting: bool): seq[XlsxBrk] =
+  ## Shift/drop breaks by their after-row/col id.
+  let bandEnd = atPos + count - 1
+  for b in brks:
+    var nb = b
+    if deleting:
+      if b.id >= atPos and b.id <= bandEnd: continue
+      if b.id > bandEnd: nb.id = b.id - count
+    elif b.id >= atPos:
+      nb.id = b.id + count
+    result.add nb
+
+proc shiftSingleRefStr(refStr: string, axisRow: bool, atPos, count: int,
+    deleting: bool): string =
+  ## Shift a single-cell ref for views (freeze topLeftCell); deleted
+  ## positions clamp to the first surviving row/col. Unparseable
+  ## refs pass through.
+  try:
+    let (fc, fr, lc, lr) = parseMergeBounds(refStr, "ref")
+    discard (lc, lr)
+    var (col, row) = (fc, fr)
+    let pos = if axisRow: row else: col
+    let bandEnd = atPos + count - 1
+    var newPos = pos
+    if deleting:
+      if pos > bandEnd: newPos = pos - count
+      elif pos >= atPos: newPos = atPos
+    elif pos >= atPos:
+      newPos = pos + count
+    if axisRow: row = newPos else: col = newPos
+    joinCellName(col, row)
+  except XlsxError:
+    refStr
+
+proc doShift(doc: var XlsxDoc, sheet: string, axisRow: bool,
+    atPos, count: int, deleting: bool) =
+  ## Shared insert/delete engine (see public procs). Shifts target
+  ## sheet structures, rewrites formulas workbook-wide (qualified
+  ## refs to the target sheet plus unqualified refs on the target
+  ## sheet), defined names, and internal hyperlink locations.
+  ## Carried parts' internal refs (pivot caches, carried tables) and
+  ## conditional-format rule formulas are not rewritten.
+  let idx = doc.sheetIndex(sheet)
+  if doc.sheets[idx].isChartSheet:
+    raise newException(XlsxError,
+      "cannot insert/delete rows or columns on a chartsheet")
+  if count < 1:
+    raise newException(XlsxError, "count must be positive: " & $count)
+  let maxPos = if axisRow: XlsxMaxRows else: XlsxMaxCols
+  if atPos < 1 or atPos > maxPos:
+    raise newException(XlsxError, "position out of range: " & $atPos)
+  if atPos + count - 1 > maxPos:
+    raise newException(XlsxError, "range exceeds sheet limits")
+  let targetName = doc.sheets[idx].name
+  let bandEnd = atPos + count - 1
+  if not deleting:
+    var maxExisting = 0
+    for key in doc.sheets[idx].cells.keys:
+      let (c, r) = keyColRow(key)
+      maxExisting = max(maxExisting, if axisRow: r else: c)
+    for m in doc.sheets[idx].merges:
+      maxExisting = max(maxExisting, if axisRow: m.lastRow else: m.lastCol)
+    if maxExisting + count > maxPos:
+      raise newException(XlsxError,
+        "insert would push cells beyond sheet limits")
+  if deleting:
+    for key, cell in doc.sheets[idx].cells.pairs:
+      let (c, r) = keyColRow(key)
+      let pos = if axisRow: r else: c
+      if pos >= atPos and pos <= bandEnd and
+          cell.kind == wckString and doc.sstTotal > 0:
+        dec doc.sstTotal
+  # Cells (with formula rewriting on the target sheet).
+  var newCells = initTable[int, XlsxWCell]()
+  for key, cell in doc.sheets[idx].cells.pairs:
+    var (col, row) = keyColRow(key)
+    let pos = if axisRow: row else: col
+    if deleting and pos >= atPos and pos <= bandEnd:
+      continue
+    var newPos = pos
+    if deleting:
+      if pos > bandEnd: newPos = pos - count
+    elif pos >= atPos:
+      newPos = pos + count
+    if axisRow: row = newPos else: col = newPos
+    var cell2 = cell
+    if cell.kind == wckFormula and cell.formula != "":
+      cell2.formula = shiftFormulaRefs(cell.formula, targetName,
+        targetName, axisRow, atPos, count, deleting)
+    if cell.kind == wckFormula and cell.ftype != "" and cell.`ref` != "":
+      try:
+        let (fc, fr, lc, lr) = parseMergeBounds(cell.`ref`, "arrayRef")
+        var (nfc, nfr, nlc, nlr) = (fc, fr, lc, lr)
+        var keep: bool
+        if axisRow:
+          let (k, a1, a2) = shiftAxisBounds(fr, lr, atPos, count, deleting)
+          keep = k
+          nfr = a1
+          nlr = a2
+        else:
+          let (k, a1, a2) = shiftAxisBounds(fc, lc, atPos, count, deleting)
+          keep = k
+          nfc = a1
+          nlc = a2
+        if keep:
+          cell2.`ref` = canonRefStr(nfc, nfr, nlc, nlr)
+        else:
+          cell2.ftype = ""
+          cell2.`ref` = ""
+      except XlsxError:
+        discard
+    newCells[cellKey(col, row)] = cell2
+  doc.sheets[idx].cells = newCells
+  # Merges.
+  var newMerges: seq[XlsxMerge] = @[]
+  for m in doc.sheets[idx].merges:
+    var (fc, fr, lc, lr) = (m.firstCol, m.firstRow, m.lastCol, m.lastRow)
+    var keep: bool
+    if axisRow:
+      let (k, a1, a2) = shiftAxisBounds(fr, lr, atPos, count, deleting)
+      keep = k
+      fr = a1
+      lr = a2
+    else:
+      let (k, a1, a2) = shiftAxisBounds(fc, lc, atPos, count, deleting)
+      keep = k
+      fc = a1
+      lc = a2
+    if keep:
+      var nm = m
+      nm.firstCol = fc
+      nm.firstRow = fr
+      nm.lastCol = lc
+      nm.lastRow = lr
+      nm.`ref` = canonRefStr(fc, fr, lc, lr)
+      newMerges.add nm
+  doc.sheets[idx].merges = newMerges
+  # Row keyed tables / column ranges.
+  if axisRow:
+    doc.sheets[idx].rowHeights = shiftIntTable(
+      doc.sheets[idx].rowHeights, atPos, count, deleting)
+    doc.sheets[idx].rowHidden = shiftIntTable(
+      doc.sheets[idx].rowHidden, atPos, count, deleting)
+    doc.sheets[idx].rowStyleIdxs = shiftIntTable(
+      doc.sheets[idx].rowStyleIdxs, atPos, count, deleting)
+    doc.sheets[idx].rowCustomFormat = shiftIntTable(
+      doc.sheets[idx].rowCustomFormat, atPos, count, deleting)
+    doc.sheets[idx].rowProps = shiftIntTable(
+      doc.sheets[idx].rowProps, atPos, count, deleting)
+    doc.sheets[idx].rowBreaks.brks = shiftBreakList(
+      doc.sheets[idx].rowBreaks.brks, atPos, count, deleting)
+  else:
+    var newCols: seq[XlsxCol] = @[]
+    for c in doc.sheets[idx].cols:
+      let (keep, a1, a2) = shiftAxisBounds(c.min, c.max, atPos, count,
+        deleting)
+      if keep:
+        var nc = c
+        nc.min = a1
+        nc.max = a2
+        newCols.add nc
+    doc.sheets[idx].cols = newCols
+    doc.sheets[idx].colBreaks.brks = shiftBreakList(
+      doc.sheets[idx].colBreaks.brks, atPos, count, deleting)
+  # Hyperlink refs on the target sheet.
+  var newLinks: seq[XlsxHyperlink] = @[]
+  for h in doc.sheets[idx].hyperlinks:
+    let shifted = shiftSqrefList(h.cell, "", targetName, axisRow, atPos,
+      count, deleting)
+    if shifted != "":
+      var nh = h
+      nh.cell = shifted
+      newLinks.add nh
+  doc.sheets[idx].hyperlinks = newLinks
+  # CF/DV sqrefs on the target sheet.
+  var newCF: seq[XlsxConditionalFormatting] = @[]
+  for b in doc.sheets[idx].conditionalFormats:
+    let shifted = shiftSqrefList(b.sqref, "", targetName, axisRow, atPos,
+      count, deleting)
+    if shifted != "":
+      var nb = b
+      nb.sqref = shifted
+      newCF.add nb
+  doc.sheets[idx].conditionalFormats = newCF
+  var newDVs: seq[XlsxDataValidation] = @[]
+  for dv in doc.sheets[idx].dataValidations:
+    let shifted = shiftSqrefList(dv.sqref, "", targetName, axisRow, atPos,
+      count, deleting)
+    if shifted != "":
+      var nd = dv
+      nd.sqref = shifted
+      newDVs.add nd
+  doc.sheets[idx].dataValidations = newDVs
+  # Authored tables.
+  var newTables: seq[XlsxTable] = @[]
+  for t in doc.sheets[idx].tables:
+    let (fc, fr, lc, lr) = parseMergeBounds(t.`ref`, "table")
+    var (nfc, nfr, nlc, nlr) = (fc, fr, lc, lr)
+    var keep: bool
+    if axisRow:
+      let (k, a1, a2) = shiftAxisBounds(fr, lr, atPos, count, deleting)
+      keep = k
+      nfr = a1
+      nlr = a2
+    else:
+      let (k, a1, a2) = shiftAxisBounds(fc, lc, atPos, count, deleting)
+      keep = k
+      nfc = a1
+      nlc = a2
+    if keep:
+      var nt = t
+      nt.`ref` = canonRefStr(nfc, nfr, nlc, nlr)
+      newTables.add nt
+  doc.sheets[idx].tables = newTables
+  # Pictures and comments anchors.
+  var newPics: seq[XlsxPicture] = @[]
+  for p in doc.sheets[idx].pictures:
+    let (c, r) = splitCellRef(p.cell)
+    let pos = if axisRow: r else: c
+    if deleting and pos >= atPos and pos <= bandEnd: continue
+    var np = p
+    var (nc, nr) = (c, r)
+    if axisRow:
+      nr = if deleting: (if pos > bandEnd: pos - count else: pos)
+        else: (if pos >= atPos: pos + count else: pos)
+    else:
+      nc = if deleting: (if pos > bandEnd: pos - count else: pos)
+        else: (if pos >= atPos: pos + count else: pos)
+    np.cell = joinCellName(nc, nr)
+    newPics.add np
+  doc.sheets[idx].pictures = newPics
+  var newCmts: seq[XlsxComment] = @[]
+  for cm in doc.sheets[idx].comments:
+    let (c, r) = splitCellRef(cm.cell)
+    let pos = if axisRow: r else: c
+    if deleting and pos >= atPos and pos <= bandEnd: continue
+    var ncm = cm
+    var (nc, nr) = (c, r)
+    if axisRow:
+      nr = if deleting: (if pos > bandEnd: pos - count else: pos)
+        else: (if pos >= atPos: pos + count else: pos)
+    else:
+      nc = if deleting: (if pos > bandEnd: pos - count else: pos)
+        else: (if pos >= atPos: pos + count else: pos)
+    ncm.cell = joinCellName(nc, nr)
+    newCmts.add ncm
+  doc.sheets[idx].comments = newCmts
+  # Freeze panes on the target sheet.
+  for v in doc.sheets[idx].views.mitems:
+    if not v.hasPane: continue
+    if axisRow:
+      let old = int(v.pane.ySplit)
+      if deleting:
+        if old >= atPos:
+          let overlap = max(0, min(old, bandEnd) - atPos + 1)
+          v.pane.ySplit = float(old - overlap)
+      elif atPos <= old:
+        v.pane.ySplit = float(old + count)
+    else:
+      let old = int(v.pane.xSplit)
+      if deleting:
+        if old >= atPos:
+          let overlap = max(0, min(old, bandEnd) - atPos + 1)
+          v.pane.xSplit = float(old - overlap)
+      elif atPos <= old:
+        v.pane.xSplit = float(old + count)
+    if v.pane.topLeftCell != "":
+      v.pane.topLeftCell = shiftSingleRefStr(v.pane.topLeftCell, axisRow,
+        atPos, count, deleting)
+  # Workbook-wide: other sheets' formulas, defined names, locations.
+  for si2, other in doc.sheets.mpairs:
+    if si2 == idx: continue
+    for key, cell in other.cells.mpairs:
+      discard key
+      if cell.kind == wckFormula and cell.formula != "":
+        cell.formula = shiftFormulaRefs(cell.formula, targetName,
+          other.name, axisRow, atPos, count, deleting)
+  for dn in doc.definedNames.mitems:
+    let own = if dn.scope == "Workbook": "" else: dn.scope
+    dn.refersTo = shiftFormulaRefs(dn.refersTo, targetName, own, axisRow,
+      atPos, count, deleting)
+  for s in doc.sheets.mitems:
+    for h in s.hyperlinks.mitems:
+      if h.location != "":
+        h.location = shiftLocationStr(h.location, targetName, axisRow,
+          atPos, count, deleting)
+
+proc insertRows*(doc: var XlsxDoc, sheet: string, atRow: int,
+    count = 1) =
+  ## Insert rows at a 1-based position, shifting cells, merges,
+  ## geometry, CF/DV ranges, tables, pictures, comments, freeze
+  ## panes, and rewriting formulas workbook-wide (qualified refs to
+  ## this sheet plus unqualified refs on it). Carried parts'
+  ## internal refs are not rewritten.
+  doc.doShift(sheet, true, atRow, count, false)
+
+proc deleteRows*(doc: var XlsxDoc, sheet: string, atRow: int,
+    count = 1) =
+  ## Delete rows at a 1-based position (see `insertRows` for what
+  ## shifts). References into the deleted band become `#REF!`.
+  doc.doShift(sheet, true, atRow, count, true)
+
+proc insertCols*(doc: var XlsxDoc, sheet: string, atCol: int,
+    count = 1) =
+  ## Insert columns at a 1-based position (see `insertRows`).
+  doc.doShift(sheet, false, atCol, count, false)
+
+proc deleteCols*(doc: var XlsxDoc, sheet: string, atCol: int,
+    count = 1) =
+  ## Delete columns at a 1-based position (see `insertRows`).
+  doc.doShift(sheet, false, atCol, count, true)
 
 # ------------------------------------------------------------- serialization
 

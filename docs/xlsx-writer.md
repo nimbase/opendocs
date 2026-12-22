@@ -378,10 +378,27 @@ instead of dropping:
   document order for mixed `<t>`/`<r>` entries instead of hoisting
   direct `<t>` runs first.
 
-See `tests/t_xlsx_write.nim` (80/80: W1 cells, W2 extras, W3 styles,
+## W4g insert/delete rows and columns
+
+- `insertRows`/`deleteRows`/`insertCols`/`deleteCols(doc, sheet, at,
+  count = 1)` shift cells, merges (expand/shrink/drop), row/col
+  geometry and styles, hyperlinks, CF/DV sqrefs, authored tables,
+  picture/comment anchors, breaks, and freeze panes.
+- Formula references rewrite workbook-wide through the efp tokenizer:
+  qualified refs to the target sheet plus unqualified refs on it
+  (absolute `$` refs shift too, structural-edit semantics). Deletes
+  turn refs into deleted bands into `#REF!` and shrink ranges;
+  defined names and internal hyperlink locations follow. Rewritten
+  formulas re-render through the tokenizer (quote normalization).
+- Not rewritten: carried parts' internal refs (pivot caches, carried
+  tables), conditional-format rule formulas. Chartsheets reject
+  structural edits; inserts that would push cells past the grid fail
+  loudly.
+
+See `tests/t_xlsx_write.nim` (85/85: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
 P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets,
 W4b array formulas, W4c tables, W4d pictures, W4e comments,
-W4f rich text).
+W4f rich text, W4g insert/delete).
