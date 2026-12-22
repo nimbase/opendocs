@@ -35,7 +35,8 @@
 ## with carried-drawing merge. W4e adds legacy comment authoring
 ## with carried comments/VML merge. W4f preserves rich-text runs
 ## through open-edit and adds `setCellRichText`. W4g adds row/column
-## insert/delete with structural reference rewriting.
+## insert/delete with structural reference rewriting. W4h adds
+## threaded comments (reader, authoring, persons merge).
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -254,6 +255,7 @@ type
     tables*: seq[XlsxTable] ## authored tables (generated parts)
     pictures*: seq[XlsxPicture] ## authored pictures (generated drawing)
     comments*: seq[XlsxComment] ## authored legacy comments
+    threadedComments*: seq[XlsxThreadedComment] ## authored threaded
     preserved*: seq[XlsxPreservedElement] ## inner-XML carry slots
 
   XlsxWriteOpts* = object
@@ -318,6 +320,9 @@ type
     hasAppProps*: bool
     customPropsTyped*: seq[XlsxCustomProp]
     authoredMedia*: seq[XlsxMediaPart] ## picture media parts
+    persons*: seq[XlsxPerson] ## threaded-comment identities
+    personsPart*: string ## persons part path, "" = conventional
+    guidCounter*: int ## threaded GUID generation counter
     appCompany*: string
     customProps*: Table[string, string]
     definedNames*: seq[XlsxDefinedName]
@@ -1507,6 +1512,112 @@ proc removeComment*(doc: var XlsxDoc, sheet, cell: string): int =
   if result == 0:
     raise newException(XlsxError, "no such authored comment: " & canon)
   doc.sheets[idx].comments = kept
+
+proc fnv1a64(data: string, seed: uint64): uint64 =
+  result = seed
+  for ch in data:
+    result = result xor uint64(ch.byte)
+    result = result * 1099511628211'u64
+
+proc hex64(v: uint64): string =
+  const digits = "0123456789ABCDEF"
+  result = newString(16)
+  for i in 0 ..< 16:
+    result[15 - i] = digits[int((v shr uint64(i * 4)) and 0xF'u64)]
+
+proc newGuid(doc: var XlsxDoc, seedStr: string): string =
+  ## Deterministic GUID-shaped id from FNV hashes of the seed plus a
+  ## doc counter, re-rolled on collision with known person/comment ids.
+  var known = initTable[string, bool]()
+  for p in doc.persons:
+    known[p.id] = true
+  for s in doc.sheets:
+    for c in s.threadedComments:
+      known[c.id] = true
+      known[c.personId] = true
+  while true:
+    inc doc.guidCounter
+    let material = seedStr & "|" & $doc.guidCounter
+    let h1 = fnv1a64(material, 1469598103934665603'u64)
+    let h2 = fnv1a64(material, 1099511628211'u64 xor 0x9E3779B97F4A7C15'u64)
+    let hex = hex64(h1) & hex64(h2)
+    let cand = "{" & hex[0 ..< 8] & "-" & hex[8 ..< 12] & "-" &
+      hex[12 ..< 16] & "-" & hex[16 ..< 20] & "-" & hex[20 ..< 32] & "}"
+    if not known.hasKey(cand):
+      return cand
+
+proc carriedThreadedPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
+    hasRel: bool, found: bool, path: string] =
+  ## Carried `/threadedComment` rel resolution (mergeable when found).
+  let owner = "xl/worksheets/sheet" & $s.sheetId & ".xml"
+  for e in doc.packageRels.getOrDefault(owner):
+    if e.relType.endsWith("/threadedComment"):
+      let path = joinPkgPath(owner, e.target)
+      return (true, doc.rawParts.hasKey(path), path)
+  (false, false, "")
+
+proc threadedNums(doc: XlsxDoc): Table[string, int] =
+  ## Fresh threadedComments part numbers per sheet name, skipping carried.
+  var used = initTable[int, bool]()
+  for name in doc.rawParts.keys:
+    if name.startsWith("xl/threadedComments/threadedComment"):
+      let n = partNumAfter(name, "threadedComment")
+      if n > 0: used[n] = true
+  for owner, entries in doc.packageRels:
+    discard owner
+    for e in entries:
+      if e.relType.endsWith("/threadedComment"):
+        let n = partNumAfter(e.target, "threadedComment")
+        if n > 0: used[n] = true
+  var counter = 1
+  for s in doc.sheets:
+    if s.threadedComments.len == 0 or s.isChartSheet: continue
+    let (_, found, _) = carriedThreadedPart(doc, s)
+    if found: continue
+    while used.hasKey(counter): inc counter
+    result[s.name] = counter
+    used[counter] = true
+    inc counter
+
+proc addThreadedComment*(doc: var XlsxDoc, sheet: string, cell: string,
+    c: XlsxThreadedComment): int =
+  ## Author a threaded comment (excelize threaded-comment parity):
+  ## resolves/creates the person by display name, assigns GUIDs.
+  ## Empty text, bad cells, chartsheets, and unmergeable carried
+  ## threaded parts fail loudly. Returns the authored index.
+  let idx = doc.sheetIndex(sheet)
+  if doc.sheets[idx].isChartSheet:
+    raise newException(XlsxError,
+      "cannot add a threaded comment to a chartsheet")
+  if c.text == "":
+    raise newException(XlsxError, "threaded comment text is empty")
+  let (col, row) = splitCellRef(cell)
+  let (hasRel, found, _) = carriedThreadedPart(doc, doc.sheets[idx])
+  if hasRel and not found:
+    raise newException(XlsxError,
+      "cannot add threaded comment: carried part not found")
+  var personId = ""
+  for p in doc.persons:
+    if p.displayName == c.author:
+      personId = p.id
+      break
+  if personId == "":
+    personId = doc.newGuid("person|" & c.author)
+    doc.persons.add XlsxPerson(id: personId, displayName: c.author)
+  var stored = c
+  stored.`ref` = joinCellName(col, row)
+  stored.personId = personId
+  stored.id = doc.newGuid(personId & "|" & stored.`ref` & "|" & c.text)
+  doc.sheets[idx].threadedComments.add stored
+  result = doc.sheets[idx].threadedComments.len - 1
+
+proc sheetUsedRelIds(doc: XlsxDoc, s: XlsxWSheet): Table[string, bool]
+proc allocPrefixedRelId(used: var Table[string, bool],
+    prefix: string): string
+
+proc sheetThreadedRelId(doc: XlsxDoc, s: XlsxWSheet): string =
+  var used = sheetUsedRelIds(doc, s)
+  allocPrefixedRelId(used, "rIdTC")
 
 # ------------------------------------------------------- W3: styles
 
@@ -3294,14 +3405,73 @@ proc buildVmlPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
   ("xl/drawings/vmlDrawing" & $num & ".vml",
     drawingBytesOf(commentsXmlDecl & toXml(root)))
 
+proc buildThreadedPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
+    path: string, data: seq[byte]] =
+  ## Threaded comments part: fresh, or authored comments appended to
+  ## the carried part (existing threads verbatim).
+  var nodes: seq[XmlNode] = @[]
+  for c in s.threadedComments:
+    var attrs = xattrsOf(@[("ref", c.`ref`), ("id", c.id),
+      ("personId", c.personId)])
+    if c.done: attrs["done"] = "1"
+    nodes.add xel("threadedComment", @[xelText("text", c.text)], attrs)
+  let (_, found, tpath) = carriedThreadedPart(doc, s)
+  if found:
+    let root = parsePartXml(doc.rawParts[tpath], tpath)
+    if root == nil or root.kind != xnElement:
+      raise newException(XlsxError, "bad threadedComments part: " & tpath)
+    for nd in nodes:
+      root.children.add nd
+    return (tpath, drawingBytesOf(commentsXmlDecl & toXml(root)))
+  let num = threadedNums(doc).getOrDefault(s.name, 1)
+  let root = xel("ThreadedComments", nodes, xattrsOf(@[
+    ("xmlns",
+      "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"),
+    ("xmlns:x",
+      "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments")]))
+  ("xl/threadedComments/threadedComment" & $num & ".xml",
+    drawingBytesOf(commentsXmlDecl & toXml(root)))
+
+proc personsFullPath(doc: XlsxDoc): string =
+  if doc.personsPart != "": doc.personsPart
+  else: "xl/persons/person.xml"
+
+proc buildPersonsPart(doc: XlsxDoc): tuple[path: string, data: seq[byte]] =
+  ## Persons part regenerated from the builder person list.
+  var nodes: seq[XmlNode] = @[]
+  for p in doc.persons:
+    var attrs = xattrsOf(@[("displayName", p.displayName), ("id", p.id)])
+    if p.userId != "": attrs["userId"] = p.userId
+    nodes.add xel("person", @[], attrs)
+  let root = xel("personList", nodes, xattrsOf(@[
+    ("xmlns",
+      "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"),
+    ("xmlns:x",
+      "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments")]))
+  (personsFullPath(doc), drawingBytesOf(commentsXmlDecl & toXml(root)))
+
+proc hasCarriedPersonRel(doc: XlsxDoc): bool =
+  for e in doc.packageRels.getOrDefault("xl/workbook.xml"):
+    if e.relType.endsWith("/person"): return true
+  false
+
 proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   let s = doc.sheets[si]
   e.decl()
-  e.openTag("worksheet",
-    xlsxAttr("xmlns",
+  var wsRootAttrs = xlsxAttr("xmlns",
       "http://schemas.openxmlformats.org/spreadsheetml/2006/main") &
     xlsxAttr("xmlns:r",
-      "http://schemas.openxmlformats.org/officeDocument/2006/relationships"))
+      "http://schemas.openxmlformats.org/officeDocument/2006/relationships")
+  for p in s.preserved:
+    if p.tag == "extLst":
+      wsRootAttrs.add xlsxAttr("xmlns:x14",
+        "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main")
+      wsRootAttrs.add xlsxAttr("xmlns:xm",
+        "http://schemas.microsoft.com/office/excel/2006/main")
+    if p.tag == "AlternateContent":
+      wsRootAttrs.add xlsxAttr("xmlns:mc",
+        "http://schemas.openxmlformats.org/markup-compatibility/2006")
+  e.openTag("worksheet", wsRootAttrs)
   if s.hasPr:
     var pattrs = ""
     if s.pr.syncHorizontal: pattrs.add xlsxAttr("syncHorizontal", "1")
@@ -3701,7 +3871,8 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
     if h.target != "": ext.add h
   let kept = sheetKeptRels(doc, s)
   if ext.len == 0 and kept.len == 0 and s.tables.len == 0 and
-      s.pictures.len == 0 and s.comments.len == 0: return false
+      s.pictures.len == 0 and s.comments.len == 0 and
+      s.threadedComments.len == 0: return false
   e.decl()
   e.openTag("Relationships",
     xlsxAttr("xmlns",
@@ -3744,6 +3915,16 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
         xlsxAttr("Id", sheetLegacyRelId(doc, s)) &
         xlsxAttr("Type", relNs & "/vmlDrawing") &
         xlsxAttr("Target", "../drawings/vmlDrawing" & $vnum & ".vml"))
+  if s.threadedComments.len > 0:
+    let (_, tfound, _) = carriedThreadedPart(doc, s)
+    if not tfound:
+      let tnum = threadedNums(doc).getOrDefault(s.name, 1)
+      e.emptyTag("Relationship",
+        xlsxAttr("Id", sheetThreadedRelId(doc, s)) &
+        xlsxAttr("Type",
+          "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment") &
+        xlsxAttr("Target",
+          "../threadedComments/threadedComment" & $tnum & ".xml"))
   for entry in kept:
     var attrs = xlsxAttr("Id", entry.id) &
       xlsxAttr("Type", entry.relType) &
@@ -4208,6 +4389,14 @@ proc workbookRelPlan(doc: XlsxDoc): tuple[sheetIds: seq[string],
   if doc.sst.len > 0:
     result.entries.add XlsxRelEntry(id: allocRelId(used, counter),
       target: "sharedStrings.xml", relType: relNs & "/sharedStrings")
+  if doc.persons.len > 0 and not hasCarriedPersonRel(doc):
+    let ptarget = if doc.personsPart.startsWith("xl/"):
+      doc.personsPart[3 .. ^1]
+    elif doc.personsPart != "": doc.personsPart
+    else: "persons/person.xml"
+    result.entries.add XlsxRelEntry(id: allocRelId(used, counter),
+      target: ptarget,
+      relType: "http://schemas.microsoft.com/office/2017/10/relationships/person")
   for entry in kept:
     result.entries.add entry
 
@@ -4581,6 +4770,21 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
           "/xl/drawings/vmlDrawing" & $vNums.getOrDefault(s.name, 1) & ".vml") &
         xlsxAttr("ContentType",
           "application/vnd.openxmlformats-officedocument.vmlDrawing"))
+  let tcNums = threadedNums(doc)
+  for s in doc.sheets:
+    if s.threadedComments.len == 0 or s.isChartSheet: continue
+    let (_, tfound, _) = carriedThreadedPart(doc, s)
+    if tfound: continue
+    e.emptyTag("Override",
+      xlsxAttr("PartName",
+        "/xl/threadedComments/threadedComment" &
+        $tcNums.getOrDefault(s.name, 1) & ".xml") &
+      xlsxAttr("ContentType",
+        "application/vnd.ms-excel.threadedComment+xml"))
+  if doc.persons.len > 0 and not hasCarriedPersonRel(doc):
+    e.emptyTag("Override",
+      xlsxAttr("PartName", "/" & personsFullPath(doc)) &
+      xlsxAttr("ContentType", "application/vnd.ms-excel.person+xml"))
   for s in doc.sheets:
     for t in s.tables:
       e.emptyTag("Override",
@@ -4644,6 +4848,14 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
   modeledParts["docProps/app.xml"] = true
   if doc.customProps.len > 0 or doc.customPropsTyped.len > 0:
     modeledParts["docProps/custom.xml"] = true
+  if doc.persons.len > 0 and not hasCarriedPersonRel(doc):
+    modeledParts[personsFullPath(doc)] = true
+  for s in doc.sheets:
+    if s.threadedComments.len == 0 or s.isChartSheet: continue
+    let (_, tfound2, _) = carriedThreadedPart(doc, s)
+    if not tfound2:
+      modeledParts["xl/threadedComments/threadedComment" &
+        $threadedNums(doc).getOrDefault(s.name, 1) & ".xml"] = true
   var carriedEmitted = initTable[string, bool]()
   for ov in doc.contentOverrides:
     let part = if ov.partName.startsWith("/"): ov.partName[1 .. ^1]
@@ -4906,6 +5118,13 @@ proc buildParts(doc: var XlsxDoc, e: var XlsxEmit):
     result.add (builtC.path, builtC.data)
     let builtV = buildVmlPart(doc, s)
     result.add (builtV.path, builtV.data)
+  for s in doc.sheets:
+    if s.threadedComments.len == 0: continue
+    let builtT = buildThreadedPart(doc, s)
+    result.add (builtT.path, builtT.data)
+  if doc.persons.len > 0:
+    let builtP = buildPersonsPart(doc)
+    result.add (builtP.path, builtP.data)
   # Carried rels parts for owners the writer does not regenerate
   # (drawings, pivot tables, comments, ...): verbatim from the
   # package graph, keyed by owner part path.
@@ -5289,6 +5508,8 @@ proc openXlsxForEditBytes*(data: seq[byte],
     result.fileRecoveryPr = f.fileRecoveryPr
     result.hasFileRecoveryPr = f.hasFileRecoveryPr
     result.preservedWorkbook = f.preservedWorkbook
+    result.persons = f.getPersons()
+    result.personsPart = personsPartPath(f)
     result.appProps = f.appProps
     result.hasAppProps = f.hasAppProps
     result.customPropsTyped = f.customPropsList

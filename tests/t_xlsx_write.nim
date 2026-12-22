@@ -1955,6 +1955,121 @@ suite "xlsx writer W4g insert/delete":
     check found
     check f.getCellValue("Sheet1", "A4") == "1"
 
+suite "xlsx writer W4h threaded comments":
+  test "addThreadedComment emits persons, threaded part, rels":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "B2", "value")
+    discard doc.addThreadedComment("Sheet1", "B2", XlsxThreadedComment(
+      author: "Alice", text: "hello thread"))
+    discard doc.addThreadedComment("Sheet1", "C3", XlsxThreadedComment(
+      author: "Bob", text: "reply here", done: true))
+    discard doc.addThreadedComment("Sheet1", "D4", XlsxThreadedComment(
+      author: "Alice", text: "second note"))
+    check doc.persons.len == 2 # Alice deduped, Bob created
+    expect XlsxError:
+      discard doc.addThreadedComment("Sheet1", "B2",
+        XlsxThreadedComment(author: "X", text: ""))
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let personsXml = bytesToStr(arch.readEntry("xl/persons/person.xml"))
+    check "displayName=\"Alice\"" in personsXml
+    check "displayName=\"Bob\"" in personsXml
+    let threadedXml = bytesToStr(
+      arch.readEntry("xl/threadedComments/threadedComment1.xml"))
+    check "ref=\"B2\"" in threadedXml
+    check "hello thread" in threadedXml
+    check "personId=\"{\"" notin threadedXml # sanity: ids are GUID-shaped
+    check "personId=\"{" in threadedXml
+    check "done=\"1\"" in threadedXml
+    let srels = bytesToStr(
+      arch.readEntry("xl/worksheets/_rels/sheet1.xml.rels"))
+    check "../threadedComments/threadedComment1.xml" in srels
+    let wbRels = bytesToStr(arch.readEntry("xl/_rels/workbook.xml.rels"))
+    check "persons/person.xml" in wbRels
+    check "/person\"" in wbRels or "/person<" in wbRels or
+      "relationships/person" in wbRels
+    let cts = bytesToStr(arch.readEntry("[Content_Types].xml"))
+    check "/xl/threadedComments/threadedComment1.xml" in cts
+    check "threadedComment+xml" in cts
+    check "/xl/persons/person.xml" in cts
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let tc = f.getThreadedComments("Sheet1")
+    check tc.len == 3
+    check tc[0].`ref` == "B2"
+    check tc[0].author == "Alice"
+    check tc[0].text == "hello thread"
+    check not tc[0].done
+    check tc[1].author == "Bob"
+    check tc[1].done
+    check tc[2].author == "Alice"
+    check tc[2].personId == tc[0].personId
+
+  test "threaded comments merge into carried persons/threaded parts":
+    var w = newZipWriter()
+    w.addFile("_rels/.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""")
+    w.addFile("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>""")
+    w.addFile("xl/_rels/workbook.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId9" Type="http://schemas.microsoft.com/office/2017/10/relationships/person" Target="persons/person.xml"/></Relationships>""")
+    w.addFile("xl/worksheets/sheet1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="2"><c r="B2" t="inlineStr"><is><t>v</t></is></c></row></sheetData></worksheet>""")
+    w.addFile("xl/worksheets/_rels/sheet1.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/></Relationships>""")
+    w.addFile("xl/threadedComments/threadedComment1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"><threadedComment ref="B2" id="{22222222-2222-2222-2222-222222222222}" personId="{11111111-1111-1111-1111-111111111111}"><text>existing thread</text></threadedComment></ThreadedComments>""")
+    w.addFile("xl/persons/person.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<personList xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"><person displayName="Carol" id="{11111111-1111-1111-1111-111111111111}" userId="carol@x"/></personList>""")
+    let f0 = openXlsxBytes(w.toBytes())
+    defer: f0.closeXlsx()
+    check f0.getThreadedComments("Sheet1").len == 1
+    check f0.getThreadedComments("Sheet1")[0].author == "Carol"
+    check f0.getPersons().len == 1
+    var doc = openXlsxForEditBytes(w.toBytes())
+    check doc.persons.len == 1
+    discard doc.addThreadedComment("Sheet1", "C3",
+      XlsxThreadedComment(author: "Dave", text: "reply"))
+    discard doc.addThreadedComment("Sheet1", "D4",
+      XlsxThreadedComment(author: "Carol", text: "follow up", done: true))
+    check doc.persons.len == 2 # Carol deduped, Dave created
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let threadedXml = bytesToStr(
+      arch.readEntry("xl/threadedComments/threadedComment1.xml"))
+    check "existing thread" in threadedXml
+    check "reply" in threadedXml
+    check "follow up" in threadedXml
+    let personsXml = bytesToStr(arch.readEntry("xl/persons/person.xml"))
+    check "displayName=\"Carol\"" in personsXml
+    check "displayName=\"Dave\"" in personsXml
+    check "carol@x" in personsXml # carried userId preserved
+    let srels = bytesToStr(
+      arch.readEntry("xl/worksheets/_rels/sheet1.xml.rels"))
+    check srels.split("relationships/threadedComment").len - 1 == 1
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let tc = f.getThreadedComments("Sheet1")
+    check tc.len == 3
+    check tc[0].author == "Carol"
+    check tc[0].text == "existing thread"
+    check tc[1].author == "Dave"
+    check tc[2].author == "Carol"
+    check tc[2].done
+    check tc[2].personId == "{11111111-1111-1111-1111-111111111111}"
+
+  test "preserved extLst gains root namespace declarations":
+    var doc = newXlsxDoc()
+    doc.setCellInt("Sheet1", "A1", 1)
+    doc.sheets[0].preserved.add XlsxPreservedElement(tag: "extLst",
+      xml: "<extLst><ext uri=\"{05C77245-D1A6-4052-BA90-BEAB8FBC5F6F}\">" &
+        "<x14:sparklineGroups xmlns:x14=\"http://schemas.microsoft.com/" &
+        "office/spreadsheetml/2009/9/main\"/></ext></extLst>")
+    let arch = openZipBytes(doc.saveXlsxBytes())
+    let xml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "xmlns:x14" in xml
+    check "sparklineGroups" in xml
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

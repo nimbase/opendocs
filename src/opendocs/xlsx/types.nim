@@ -783,6 +783,23 @@ type
     authorId*: int ## index into the part authors table, -1 = absent
     text*: string ## concatenated text content
 
+  XlsxPerson* = object
+    ## One `persons/person` identity (threaded comments).
+    id*: string ## GUID as written, braces included
+    displayName*: string
+    userId*: string
+
+  XlsxThreadedComment* = object
+    ## One threaded comment (reader info and authoring input).
+    ## Authoring: `author` is the display name resolved/created in
+    ## the persons list; `personId` assigns at add time.
+    `ref`*: string
+    id*: string ## GUID as written
+    personId*: string
+    author*: string ## resolved display name (reader) / input name
+    text*: string
+    done*: bool
+
   XlsxSheet* = object
     name*: string
     sheetId*: int

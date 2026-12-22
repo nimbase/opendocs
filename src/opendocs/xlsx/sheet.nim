@@ -880,6 +880,51 @@ proc deepText(n: XmlNode): string =
     for c in n.children:
       result.add deepText(c)
 
+proc personsPartPath(f: XlsxFile): string =
+  ## Persons part via workbook rels (`/person`), else the conventional
+  ## `xl/persons/person.xml` when present, else "".
+  for e in f.rels.getOrDefault("xl/workbook.xml"):
+    if e.relType.endsWith("/person"):
+      return joinPkgPath("xl/workbook.xml", e.target)
+  if f.hasPart("xl/persons/person.xml"):
+    return "xl/persons/person.xml"
+  ""
+
+proc getPersons*(f: XlsxFile): seq[XlsxPerson] =
+  ## Threaded-comment identities from the persons part, in file order.
+  let path = personsPartPath(f)
+  if path == "": return @[]
+  let root = readXmlPart(f, path)
+  if root == nil: return @[]
+  for p in childElemsL(root, "person"):
+    result.add XlsxPerson(id: optAttr(p, "id"),
+      displayName: optAttr(p, "displayName"),
+      userId: optAttr(p, "userId"))
+
+proc getThreadedComments*(f: XlsxFile,
+    sheet: string): seq[XlsxThreadedComment] =
+  ## Threaded comments for a sheet via its `/threadedComment` rel,
+  ## authors resolved through the persons part. Empty when absent.
+  let s = getSheet(f, sheet)
+  var target = ""
+  for e in f.rels.getOrDefault(s.part):
+    if e.relType.endsWith("/threadedComment"):
+      target = joinPkgPath(s.part, e.target)
+      break
+  if target == "": return @[]
+  let root = readXmlPart(f, target)
+  if root == nil: return @[]
+  var byId = initTable[string, string]()
+  for p in f.getPersons():
+    byId[p.id] = p.displayName
+  for cn in childElemsL(root, "threadedComment"):
+    let pid = optAttr(cn, "personId")
+    result.add XlsxThreadedComment(`ref`: optAttr(cn, "ref"),
+      id: optAttr(cn, "id"), personId: pid,
+      author: byId.getOrDefault(pid),
+      text: deepText(firstChildL(cn, "text")),
+      done: boolAttr(cn, "done"))
+
 proc getComments*(f: XlsxFile, sheet: string): seq[XlsxCommentInfo] =
   ## Legacy comments for a sheet via its `/comments` relationship.
   ## Empty when the sheet carries no comments part. Threaded comments

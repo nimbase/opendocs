@@ -395,10 +395,26 @@ instead of dropping:
   structural edits; inserts that would push cells past the grid fail
   loudly.
 
-See `tests/t_xlsx_write.nim` (85/85: W1 cells, W2 extras, W3 styles,
+## W4h threaded comments
+
+- Reader: `getThreadedComments(f, sheet)` resolves threaded comments
+  (ref, GUIDs, author display name, text, done) via the sheet
+  `/threadedComment` rel and the persons part (`getPersons`).
+- Authoring: `addThreadedComment(doc, sheet, cell, XlsxThreadedComment)`
+  resolves/creates persons by display name with deterministic
+  FNV-derived GUIDs, generates threadedComments and persons parts,
+  workbook `/person` and sheet `/threadedComment` rels (skipping
+  carried ids), and content-type overrides.
+- Carried threaded parts merge by appending comments; the persons
+  part regenerates from the builder person list (carried userIds
+  preserved). Worksheet roots gain `xmlns:x14`/`xmlns:xm`/`xmlns:mc`
+  declarations when preserved extLst/AlternateContent content is
+  present.
+
+See `tests/t_xlsx_write.nim` (88/88: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
 P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets,
 W4b array formulas, W4c tables, W4d pictures, W4e comments,
-W4f rich text, W4g insert/delete).
+W4f rich text, W4g insert/delete, W4h threaded comments).
