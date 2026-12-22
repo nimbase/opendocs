@@ -1400,6 +1400,63 @@ suite "xlsx writer W4a chartsheets":
     defer: g.closeXlsx()
     check g.getSheetList() == @["Sheet1"]
 
+suite "xlsx writer W4b array formulas":
+  test "array and dataTable anchors survive open-edit":
+    var w = newZipWriter()
+    w.addFile("_rels/.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""")
+    w.addFile("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>""")
+    w.addFile("xl/_rels/workbook.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""")
+    w.addFile("xl/worksheets/sheet1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>2</v></c><c r="D1"><f t="dataTable" ref="D1:E2" dt2D="1" dtr="1" r1="A1" r2="A2"/><v>9</v></c></row><row r="2"><c r="B2" t="str"><f t="array" ref="B2:C3">SUM(A1:A2*B1:B2)</f><v>arr</v></c><c r="C2"><v>1</v></c></row><row r="3"><c r="B3"><v>2</v></c><c r="C3"><v>3</v></c></row></sheetData></worksheet>""")
+    var doc = openXlsxForEditBytes(w.toBytes())
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let xml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "t=\"array\"" in xml
+    check "ref=\"B2:C3\"" in xml
+    check "t=\"dataTable\"" in xml
+    check "dt2D=\"1\"" in xml
+    check "r1=\"A1\"" in xml
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getCellFormula("Sheet1", "B2") == "SUM(A1:A2*B1:B2)"
+    check f.getCellValue("Sheet1", "B2") == "arr"
+    check f.getCellValue("Sheet1", "C3") == "3"
+    check f.getCellValue("Sheet1", "D1") == "9"
+
+  test "array formula setters author anchors":
+    var doc = newXlsxDoc()
+    doc.setCellNum("Sheet1", "C2", 1.0)
+    doc.setCellNum("Sheet1", "B3", 2.0)
+    doc.setCellArrayFormulaValue("Sheet1", "B2:C3",
+      "SUM(A1:A2*B1:B2)", 42.0)
+    doc.setCellArrayFormulaStr("Sheet1", "E1:F2", "TEXT(A1)", "out")
+    expect XlsxError:
+      doc.setCellArrayFormulaValue("Sheet1", "B2:C3", "", 1.0)
+    expect XlsxError:
+      doc.setCellArrayFormula("Sheet1", "bogus", "SUM(A1)")
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let xml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "ref=\"B2:C3\"" in xml
+    check "ref=\"E1:F2\"" in xml
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getCellFormula("Sheet1", "B2") == "SUM(A1:A2*B1:B2)"
+    check f.getCellValue("Sheet1", "B2") == "42"
+    check f.getCellValue("Sheet1", "C2") == "1"
+    check f.getCellFormula("Sheet1", "E1") == "TEXT(A1)"
+    check f.getCellValue("Sheet1", "E1") == "out"
+    # Anchor round-trips through open-edit unchanged.
+    var ed = openXlsxForEditBytes(img)
+    let g = openXlsxBytes(ed.saveXlsxBytes())
+    defer: g.closeXlsx()
+    check g.getCellFormula("Sheet1", "B2") == "SUM(A1:A2*B1:B2)"
+    check g.getCellFormula("Sheet1", "E1") == "TEXT(A1)"
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

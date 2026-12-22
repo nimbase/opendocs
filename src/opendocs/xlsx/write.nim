@@ -30,6 +30,7 @@
 ## preservation with id-collision-safe merging. W3+ P3 adds edit
 ## operations (clearCell, removeMerge/Hyperlink, sheet remove/
 ## rename/reorder). W4a adds chartsheet carry-through on open-edit.
+## W4b adds array/dataTable formula preservation and authoring.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -61,9 +62,9 @@
 ##   keep stored text verbatim; `t="d"` ISO dates become serials
 ##   (excelize `getCellDate` parity); bools coerce on `"1"`; rich-text
 ##   runs flatten to plain text; shared formulas flatten to plain
-##   formulas with per-cell cached values; array/dataTable formulas and
-##   chartsheets fail loudly rather than corrupt; `xl/calcChain.xml` is
-##   always dropped (hosts recompute on load).
+##   formulas with per-cell cached values; array/dataTable formulas
+##   keep type/ref on the anchor cell; chartsheets carry verbatim;
+##   `xl/calcChain.xml` is always dropped (hosts recompute on load).
 ## - Zip entry timestamps come from `opendocs/zip` (`now().utc()`), so
 ##   two saves of the same model differ byte-wise. Round-trip tests
 ##   compare through the reader, never byte-wise (same as the docx
@@ -107,6 +108,12 @@ type
       cachedVal*: string ## "" = no `<v>` (recalc on load)
       cachedIsStr*: bool ## true -> `t="str"`, false -> numeric/no `t`
       cachedKind*: string ## "", "str", "b", "e"; "" derives from cachedIsStr
+      ftype*: string ## "", "array", "dataTable" (anchor cells only)
+      `ref`*: string ## array/dataTable range as written
+      dt2d*: bool ## dataTable two-dimensional flag
+      dtr*: bool ## dataTable row-oriented flag
+      r1*: string ## dataTable first input cell
+      r2*: string ## dataTable second input cell
     of wckError:
       errText*: string ## `t="e"` body (`#DIV/0!`, ...), verbatim
 
@@ -597,6 +604,46 @@ proc setCellFormulaError*(doc: var XlsxDoc, sheet, cellRef,
     raise newException(XlsxError, "error text is empty")
   doc.putCell(sheet, cellRef, XlsxWCell(kind: wckFormula,
     formula: formula, cachedVal: errText, cachedKind: "e"))
+
+proc setCellArrayFormula*(doc: var XlsxDoc, sheet, refRange,
+    formula: string) =
+  ## Array-entered formula over a range (`t="array"` on the anchor
+  ## cell only, no cached value). Member cells are plain setters.
+  if formula == "":
+    raise newException(XlsxError, "formula is empty")
+  if formula.startsWith("="):
+    raise newException(XlsxError,
+      "formula must not start with '=': " & formula)
+  let (fc, fr, lc, lr) = parseMergeBounds(refRange, "setCellArrayFormula")
+  let anchor = joinCellName(fc, fr)
+  let canon = if fc == lc and fr == lr: anchor
+    else: anchor & ":" & joinCellName(lc, lr)
+  doc.putCell(sheet, anchor, XlsxWCell(kind: wckFormula,
+    formula: formula, ftype: "array", `ref`: canon))
+
+proc setCellArrayFormulaValue*(doc: var XlsxDoc, sheet, refRange,
+    formula: string, cached: float) =
+  ## Array formula with a numeric cached value on the anchor cell.
+  if cached.classify in {fcNan, fcInf, fcNegInf}:
+    raise newException(XlsxError, "formula cached value is non-finite")
+  doc.setCellArrayFormula(sheet, refRange, formula)
+  let (fc, fr, _, _) = parseMergeBounds(refRange, "setCellArrayFormulaValue")
+  let idx = doc.sheetIndex(sheet)
+  var cell = doc.sheets[idx].cells[cellKey(fc, fr)]
+  cell.cachedVal = excelFloatStr(cached)
+  doc.sheets[idx].cells[cellKey(fc, fr)] = cell
+
+proc setCellArrayFormulaStr*(doc: var XlsxDoc, sheet, refRange,
+    formula, cached: string) =
+  ## Array formula with a string cached value (`t="str"` anchor).
+  doc.setCellArrayFormula(sheet, refRange, formula)
+  let (fc, fr, _, _) = parseMergeBounds(refRange, "setCellArrayFormulaStr")
+  let idx = doc.sheetIndex(sheet)
+  var cell = doc.sheets[idx].cells[cellKey(fc, fr)]
+  cell.cachedVal = truncateUtf16(cached, MaxCellChars)
+  cell.cachedIsStr = true
+  cell.cachedKind = "str"
+  doc.sheets[idx].cells[cellKey(fc, fr)] = cell
 
 # ------------------------------------------------------- W2: sheet extras
 
@@ -1441,7 +1488,14 @@ proc writeCell(e: var XlsxEmit, doc: var XlsxDoc, col, row: int,
       e.openTag("c", base & xlsxAttr("t", ctype))
     else:
       e.openTag("c", base)
-    e.elemNode("f", cell.formula)
+    var fattrs = ""
+    if cell.ftype != "": fattrs.add xlsxAttr("t", cell.ftype)
+    if cell.`ref` != "": fattrs.add xlsxAttr("ref", cell.`ref`)
+    if cell.dt2d: fattrs.add xlsxAttr("dt2D", "1")
+    if cell.dtr: fattrs.add xlsxAttr("dtr", "1")
+    if cell.r1 != "": fattrs.add xlsxAttr("r1", cell.r1)
+    if cell.r2 != "": fattrs.add xlsxAttr("r2", cell.r2)
+    e.elemNode("f", cell.formula, fattrs)
     if cell.cachedVal != "" or ctype != "":
       e.elemNode("v", cell.cachedVal)
     e.closeTag("c")
@@ -3317,8 +3371,8 @@ proc hydrateCell(doc: var XlsxDoc, f: XlsxFile, sheet: string, c: Cell) =
   ## `siText` parity); `t="d"` ISO dates normalize to serials (excelize
   ## `getCellDate` parity); shared formulas flatten to plain formulas
   ## with per-cell cached values (the anchor translation is already the
-  ## computed text); array/dataTable formulas fail loudly (flattening
-  ## them would silently change calc semantics); out-of-range style
+  ## computed text); array/dataTable formulas keep type/ref (and
+  ## dataTable inputs) on the anchor cell; out-of-range style
   ## indices fail loudly.
   let r = joinCellName(c.col, c.row)
   if c.styleIdx < 0 or c.styleIdx >= doc.styleXfs.len:
@@ -3351,6 +3405,20 @@ proc hydrateCell(doc: var XlsxDoc, f: XlsxFile, sheet: string, c: Cell) =
       put XlsxWCell(kind: wckFormula, styleIdx: c.styleIdx,
         formula: text, cachedVal: c.raw,
         cachedIsStr: cachedKind == "str", cachedKind: cachedKind)
+    of "array", "dataTable":
+      # Anchor-only in valid files: type/ref (and dataTable inputs)
+      # ride on this cell; range members hydrate as plain values.
+      let cachedKind = case c.cellType
+        of ctyFormula: "str"
+        of ctyBool: "b"
+        of ctyError: "e"
+        else: ""
+      put XlsxWCell(kind: wckFormula, styleIdx: c.styleIdx,
+        formula: c.formula.content, cachedVal: c.raw,
+        cachedIsStr: cachedKind == "str", cachedKind: cachedKind,
+        ftype: c.formula.ftype, `ref`: c.formula.`ref`,
+        dt2d: c.formula.dt2d, dtr: c.formula.dtr,
+        r1: c.formula.r1, r2: c.formula.r2)
     else:
       raise newException(XlsxError,
         "unsupported formula type in " & sheet & "!" & r & ": " &
@@ -3404,10 +3472,8 @@ proc openXlsxForEditBytes*(data: seq[byte],
   ## present) carries byte-exact so theme-indexed colors survive.
   ## Unmodeled parts carry as `rawParts` except `xl/calcChain.xml`,
   ## which is always dropped (stale caches must never survive an edit;
-  ## hosts recompute on load). Chartsheets (sheets without a worksheet
-  ## part) fail loudly: the builder cannot represent them, and silent
-  ## sheet loss is worse than refusal. Sheet `state` is unmodeled (the
-  ## reader does not parse it; sheets always emit visible).
+  ## hosts recompute on load). Chartsheets carry verbatim as flagged
+  ## builder sheets (missing parts and other sheet kinds fail loudly).
   let f = openXlsxBytes(data, opts)
   try:
     result = XlsxDoc(date1904: f.date1904,

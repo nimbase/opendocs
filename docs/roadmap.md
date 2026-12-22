@@ -42,6 +42,7 @@ Todo:
 - XLSX writer W3+ P2d done (workbook structs, package rels/content-types preservation, app/custom props)
 - XLSX writer W3+ P3 done (edit ops: clear/remove/rename/reorder)
 - XLSX writer W4a done (chartsheet carry-through on open-edit)
+- XLSX writer W4b done (array/dataTable formula preservation and authoring)
 - [x] XLSX Phase D (read-only OLE for `vbaProject.bin`: ole2 reader, VBA listing, extension consistency)
 - [ ] OLE decryption (password-protected workbooks raise a distinct error; ECMA-376 decrypt deferred)
 - PPTX read + write

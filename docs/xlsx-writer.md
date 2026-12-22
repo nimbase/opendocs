@@ -128,13 +128,13 @@ hyperlinks incl. rels part, defined names with scopes).
   cells (numbers verbatim, strings resolved to plain text, `t="d"` ISO
   dates normalized to serials per excelize `getCellDate`, bools coerced
   on `1`, errors carried, shared formulas flattened to plain formulas
-  with per-cell cached values, array/dataTable formulas refused loudly),
+  with per-cell cached values, array/dataTable formulas kept on the
+  anchor cell with type/ref),
   style tables verbatim (indices stay aligned), merges/cols/row
   geometry/hyperlinks/defined names/docProps carried, source theme
   carried byte-exact. `xl/calcChain.xml` always dropped (stale caches
-  must not survive an edit); chartsheets fail loudly (unrepresentable,
-  and silent sheet loss is worse); sheet `state` is unmodeled (the
-  reader does not parse it; sheets always emit visible).
+  must not survive an edit); chartsheets carry verbatim (W4a); sheet
+  `state` is modeled (W3+ P2a).
 
 ## W3+ P0 fidelity fixes
 
@@ -300,8 +300,20 @@ instead of dropping:
 - Reader: `sheetKinds` maps sheet names to
   `worksheet`/`chartsheet`/`other` from workbook rel types.
 
-See `tests/t_xlsx_write.nim` (67/67: W1 cells, W2 extras, W3 styles,
+## W4b array formulas
+
+- Array and dataTable formulas preserve on open-edit: type, ref, and
+  dataTable inputs (`dt2D`/`dtr`/`r1`/`r2`, now parsed into
+  `CellFormula`) ride on the anchor cell; range members hydrate as
+  plain cached values.
+- Authoring: `setCellArrayFormula(doc, sheet, ref, formula)`,
+  `setCellArrayFormulaValue(..., cached: float)`,
+  `setCellArrayFormulaStr(..., cached: string)` write the anchor
+  cell only; member cells are ordinary setters.
+
+See `tests/t_xlsx_write.nim` (69/69: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
-P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets).
+P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets,
+W4b array formulas).

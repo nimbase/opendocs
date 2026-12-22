@@ -30,6 +30,10 @@ type
     ftype*: string ## normal/array/shared/dataTable, "" = plain
     si*: int ## shared-formula index, -1 = absent
     `ref`*: string ## shared-formula range, "" = absent
+    dt2d*: bool ## dataTable: two-dimensional table
+    dtr*: bool ## dataTable: row-oriented (vs column)
+    r1*: string ## dataTable first input cell, "" = absent
+    r2*: string ## dataTable second input cell, "" = absent
 
   Cell* = object
     col*: int ## 1-based column (positional fallback resolved at parse)

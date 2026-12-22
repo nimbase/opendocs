@@ -35,7 +35,9 @@ proc parseCell(cNode: XmlNode, posCol, posRow: int): Cell =
         raise newException(XlsxError,
           "bad shared-formula index: " & siRaw)
     result.formula = CellFormula(content: childText(fNode),
-      ftype: optAttr(fNode, "t"), si: si, `ref`: optAttr(fNode, "ref"))
+      ftype: optAttr(fNode, "t"), si: si, `ref`: optAttr(fNode, "ref"),
+      dt2d: boolAttr(fNode, "dt2D"), dtr: boolAttr(fNode, "dtr"),
+      r1: optAttr(fNode, "r1"), r2: optAttr(fNode, "r2"))
   let isNode = firstChildL(cNode, "is")
   if isNode != nil:
     result.inlineText = siText(isNode)
