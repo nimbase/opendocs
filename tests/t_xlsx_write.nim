@@ -997,6 +997,124 @@ suite "xlsx writer W3+ P2b print setup":
     check sheet.colBreaks.brks[0].id == 2
     check not sheet.colBreaks.brks[0].man
 
+suite "xlsx writer W3+ P2c sheet extras":
+  test "protection/filter/sort/phonetic/refs/preserved survive open-edit":
+    var w = newZipWriter()
+    w.addFile("_rels/.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""")
+    w.addFile("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>""")
+    w.addFile("xl/_rels/workbook.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>""")
+    w.addFile("xl/styles.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>""")
+    w.addFile("xl/worksheets/sheet1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="A1:B6"/><sheetViews><sheetView tabSelected="1" workbookViewId="0"><selection activeCell="A1" sqref="A1"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>hdr</t></is></c><c r="B1" t="inlineStr"><is><t>val</t></is></c></row><row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c></row></sheetData><sheetCalcPr calcId="124519" fullCalcOnLoad="1"/><sheetProtection sheet="1" objects="1" formatCells="1" password="secret"/><scenarios><scenario name="S1"/></scenarios><autoFilter ref="A1:B5"><filterColumn colId="0"><filters blank="1"><filter val="open"/></filters></filterColumn><filterColumn colId="1" hiddenButton="1"><customFilters and="1"><customFilter operator="equal" val="x"/></customFilters></filterColumn></autoFilter><sortState ref="A1:B5" columnSort="1"><sortCondition ref="A1:A5" descending="1"/></sortState><mergeCells count="1"><mergeCell ref="A6:B6"/></mergeCells><phoneticPr alignment="center" fontId="2" type="full"/><ignoredErrors><ignoredError sqref="B2" numberStoredAsText="1" evalError="1"/></ignoredErrors><smartTags><smartTag type="x" ref="A1"/></smartTags><drawing r:id="rIdD"/><legacyDrawing r:id="rIdL"/><picture r:id="rIdP"/><oleObjects><oleObject progId="Excel.Application"/></oleObjects><tableParts count="2"><tablePart r:id="rIdT1"/><tablePart r:id="rIdT2"/></tableParts><extLst><ext uri="{123}"><foo>bar</foo></ext></extLst></worksheet>""")
+    var doc = openXlsxForEditBytes(w.toBytes())
+    doc.setCellStr("Data", "A2", "edited")
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getCellValue("Data", "A1") == "hdr"
+    check f.getCellValue("Data", "A2") == "edited"
+    let sheet = f.getSheet("Data")
+    check sheet.hasSheetProtection
+    check sheet.sheetProtection.sheet
+    check sheet.sheetProtection.objects
+    check sheet.sheetProtection.formatCells
+    check sheet.sheetProtection.password == "secret"
+    check sheet.hasAutoFilter
+    check sheet.autoFilter.`ref` == "A1:B5"
+    check sheet.autoFilter.columns.len == 2
+    check sheet.autoFilter.columns[0].hasFilters
+    check sheet.autoFilter.columns[0].filters.blank
+    check sheet.autoFilter.columns[0].filters.filters[0].val == "open"
+    check sheet.autoFilter.columns[1].hiddenButton
+    check sheet.autoFilter.columns[1].hasCustomFilters
+    check sheet.autoFilter.columns[1].customFilters.andJoin
+    check sheet.autoFilter.columns[1].customFilters.filters[0].operator == "equal"
+    check sheet.hasSortState
+    check sheet.sortState.columnSort
+    check "sortCondition" in sheet.sortState.conditionsXml
+    check sheet.hasPhoneticPr
+    check sheet.phoneticPr.alignment == "center"
+    check sheet.phoneticPr.hasFontId
+    check sheet.phoneticPr.fontId == 2
+    check sheet.phoneticPr.phoneticType == "full"
+    check sheet.hasIgnoredErrors
+    check sheet.ignoredErrors[0].sqref == "B2"
+    check sheet.ignoredErrors[0].numberStoredAsText
+    check sheet.ignoredErrors[0].evalError
+    check sheet.drawingRid == "rIdD"
+    check sheet.legacyDrawingRid == "rIdL"
+    check sheet.pictureRid == "rIdP"
+    check sheet.tableParts == @["rIdT1", "rIdT2"]
+    var preservedTags: seq[string] = @[]
+    for p in sheet.preserved: preservedTags.add p.tag
+    check "sheetCalcPr" in preservedTags
+    check "scenarios" in preservedTags
+    check "smartTags" in preservedTags
+    check "oleObjects" in preservedTags
+    check "extLst" in preservedTags
+    let arch = openZipBytes(img)
+    let xml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "<scenario" in xml # preserved scenarios content
+    check "Excel.Application" in xml # preserved oleObjects content
+    let order = ["<sheetCalcPr", "<sheetProtection", "<scenarios",
+      "<autoFilter", "<sortState", "<mergeCells", "<phoneticPr",
+      "<ignoredErrors", "<drawing r:id", "<picture", "<oleObjects",
+      "<tableParts", "<extLst"]
+    var last = -1
+    for tag in order:
+      let pos = xml.find(tag)
+      check pos > last
+      last = pos
+
+  test "P2c setters round-trip and validation":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "hdr")
+    doc.setAutoFilter("Sheet1", "A1:B3", @[
+      XlsxFilterColumn(colId: 0, hasFilters: true,
+        filters: XlsxFilters(blank: true,
+          filters: @[XlsxFilterItem(val: "open")])),
+      XlsxFilterColumn(colId: 1, hiddenButton: true)])
+    doc.setSortState("Sheet1", XlsxSortState(columnSort: true,
+      `ref`: "A1:B3",
+      conditionsXml: "<sortCondition ref=\"A1:A3\" descending=\"1\"/>"))
+    doc.protectSheet("Sheet1", XlsxSheetProtection(sheet: true,
+      formatCells: true, password: "hash"))
+    doc.setPhoneticPr("Sheet1", XlsxPhoneticPr(alignment: "center",
+      fontId: 1, hasFontId: true))
+    doc.setIgnoredErrors("Sheet1", @[XlsxIgnoredError(sqref: "A1",
+      numberStoredAsText: true)])
+    doc.addTablePartRef("Sheet1", "rIdT1")
+    doc.addTablePartRef("Sheet1", "rIdT2")
+    expect XlsxError:
+      doc.setAutoFilter("Sheet1", "ZZZ9")
+    expect XlsxError:
+      doc.addTablePartRef("Sheet1", "")
+    expect XlsxError:
+      doc.setSortState("Sheet1", XlsxSortState())
+    let f = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f.closeXlsx()
+    let sheet = f.getSheet("Sheet1")
+    check sheet.hasAutoFilter
+    check sheet.autoFilter.columns[0].filters.filters[0].val == "open"
+    check sheet.hasSortState
+    check "sortCondition" in sheet.sortState.conditionsXml
+    check sheet.hasSheetProtection
+    check sheet.sheetProtection.sheet
+    check sheet.sheetProtection.password == "hash"
+    check sheet.hasPhoneticPr and sheet.phoneticPr.fontId == 1
+    check sheet.ignoredErrors[0].numberStoredAsText
+    check sheet.tableParts == @["rIdT1", "rIdT2"]
+    var doc2 = newXlsxDoc()
+    doc2.setAutoFilter("Sheet1", "A1:B2")
+    doc2.clearAutoFilter("Sheet1")
+    let arch = openZipBytes(doc2.saveXlsxBytes())
+    check "<autoFilter" notin bytesToStr(
+      arch.readEntry("xl/worksheets/sheet1.xml"))
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

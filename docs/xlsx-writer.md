@@ -219,7 +219,30 @@ instead of dropping:
   afterCol)`. Break counts emit from the brk list; a stored
   `manualBreakCount` of 0 recomputes from `man` flags.
 
-See `tests/t_xlsx_write.nim` (55/55: W1 cells, W2 extras, W3 styles,
+## W3+ P2c sheet extras and preserved elements
+
+- Typed and carried: `sheetProtection` (`protectSheet`; password and
+  hash attrs store verbatim, hashing is the caller's job),
+  `autoFilter` with per-column criteria (`setAutoFilter`,
+  `clearAutoFilter`), `sortState` (attrs typed, conditions carried as
+  inner XML like excelize), `phoneticPr`, `ignoredErrors`, and the
+  `drawing`/`legacyDrawing`/`legacyDrawingHF`/`picture` r:id
+  references plus `tableParts` r:ids (`addTablePartRef`). Relationship
+  targets for carried drawing/table parts ride along with P2d rels
+  preservation; until then the r:ids are preserved in sheet XML.
+- Inner-XML preservation (excelize `xlsxInnerXML` parity) for the
+  long tail, re-emitted verbatim in schema position:
+  `sheetCalcPr`, `protectedRanges`, `scenarios`, `dataConsolidate`,
+  `customSheetViews`, `customSheetProps`, `cellWatches`, `smartTags`,
+  `oleObjects`, `controls`, `webPublishItems`, `AlternateContent`,
+  `drawingHF`, `extLst` (reader field: `preserved`).
+- Worksheet emission now follows full schema sequence order
+  (sheetCalcPr/protection/filter/sort slots before merges, tail slots
+  after breaks), replacing the earlier merges-right-after-sheetData
+  placement.
+
+See `tests/t_xlsx_write.nim` (57/57: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
-W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print).
+W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
+P2c sheet extras).

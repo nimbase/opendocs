@@ -23,7 +23,9 @@
 ## data validation, and row/column styles. W3+ P2a adds full
 ## sheetPr/sheetViews/sheetFormatPr and workbook struct carry.
 ## W3+ P2b adds the print setup group (options/margins/pageSetup/
-## headerFooter/breaks).
+## headerFooter/breaks). W3+ P2c adds sheetProtection, autoFilter/
+## sortState, drawing/table refs, and inner-XML preserved slots,
+## with full schema-order worksheet emission.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -153,6 +155,23 @@ type
     hasRowBreaks*: bool
     colBreaks*: XlsxBreaks
     hasColBreaks*: bool
+    autoFilter*: XlsxAutoFilter
+    hasAutoFilter*: bool
+    sortState*: XlsxSortState
+    hasSortState*: bool
+    sheetProtection*: XlsxSheetProtection
+    hasSheetProtection*: bool
+    phoneticPr*: XlsxPhoneticPr
+    hasPhoneticPr*: bool
+    ignoredErrors*: seq[XlsxIgnoredError]
+    hasIgnoredErrors*: bool
+    drawingRid*: string ## `<drawing r:id>` (rels carried in P2d)
+    legacyDrawingRid*: string ## `<legacyDrawing r:id>`
+    legacyDrawingHfRid*: string ## `<legacyDrawingHF r:id>`
+    pictureRid*: string ## `<picture r:id>` background image
+    tableParts*: seq[string] ## `<tableParts>` r:ids
+    hasTableParts*: bool
+    preserved*: seq[XlsxPreservedElement] ## inner-XML carry slots
 
   XlsxWriteOpts* = object
     ## Spill policy for large saves (mirrors `XlsxReadOpts` caps style).
@@ -799,6 +818,72 @@ proc addColBreak*(doc: var XlsxDoc, sheet: string, afterCol: int,
   doc.sheets[idx].colBreaks.brks.add XlsxBrk(id: afterCol, min: 0,
     max: XlsxMaxRows, man: manual)
 
+proc setAutoFilter*(doc: var XlsxDoc, sheet, rangeRef: string,
+    columns: seq[XlsxFilterColumn] = @[]) =
+  ## Set `<autoFilter>` over a range with optional per-column criteria
+  ## (excelize `AutoFilter` parity). Bad ranges and negative column
+  ## ids fail loudly.
+  discard parseMergeBounds(rangeRef, "setAutoFilter")
+  for c in columns:
+    if c.colId < 0:
+      raise newException(XlsxError, "filter column id is negative")
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].autoFilter = XlsxAutoFilter(`ref`: rangeRef,
+    columns: columns)
+  doc.sheets[idx].hasAutoFilter = true
+
+proc clearAutoFilter*(doc: var XlsxDoc, sheet: string) =
+  ## Remove `<autoFilter>` and `<sortState>` from a sheet.
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].hasAutoFilter = false
+  doc.sheets[idx].autoFilter = XlsxAutoFilter()
+  doc.sheets[idx].hasSortState = false
+  doc.sheets[idx].sortState = XlsxSortState()
+
+proc setSortState*(doc: var XlsxDoc, sheet: string,
+    sortState: XlsxSortState) =
+  ## Set `<sortState>`; its `ref` must be a valid range.
+  if sortState.`ref` == "":
+    raise newException(XlsxError, "sortState ref is empty")
+  discard parseMergeBounds(sortState.`ref`, "setSortState")
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].sortState = sortState
+  doc.sheets[idx].hasSortState = true
+
+proc protectSheet*(doc: var XlsxDoc, sheet: string,
+    prot: XlsxSheetProtection) =
+  ## Set `<sheetProtection>`. Hash/password attrs store verbatim;
+  ## hashing a plain password (excelize `ProtectSheet` does this
+  ## when given algorithm options) is the caller's job here.
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].sheetProtection = prot
+  doc.sheets[idx].hasSheetProtection = true
+
+proc setPhoneticPr*(doc: var XlsxDoc, sheet: string,
+    pr: XlsxPhoneticPr) =
+  ## Set `<phoneticPr>` display properties.
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].phoneticPr = pr
+  doc.sheets[idx].hasPhoneticPr = true
+
+proc setIgnoredErrors*(doc: var XlsxDoc, sheet: string,
+    errors: seq[XlsxIgnoredError]) =
+  ## Set `<ignoredErrors>` ranges (each sqref validated).
+  for e in errors:
+    discard parseMergeBounds(e.sqref, "setIgnoredErrors")
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].ignoredErrors = errors
+  doc.sheets[idx].hasIgnoredErrors = true
+
+proc addTablePartRef*(doc: var XlsxDoc, sheet, rid: string) =
+  ## Append a `<tableParts>` relationship id (preservation/authoring
+  ## hook; the table part and its sheet rel ride along in P2d).
+  if rid == "":
+    raise newException(XlsxError, "table part rid is empty")
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].hasTableParts = true
+  doc.sheets[idx].tableParts.add rid
+
 # ------------------------------------------------------- W3: styles
 
 func builtinNumFmtId(code: string): int =
@@ -1257,6 +1342,100 @@ proc writeCfRule(e: var XlsxEmit, rule: XlsxCfRule) =
     discard
   e.closeTag("cfRule")
 
+proc writePreserved(e: var XlsxEmit, s: XlsxWSheet, slot: string) =
+  ## Re-emit carried inner-XML elements for one schema slot verbatim.
+  for p in s.preserved:
+    if p.tag == slot:
+      e.addRaw(p.xml)
+
+proc writeFilterColumn(e: var XlsxEmit, c: XlsxFilterColumn) =
+  ## One `filterColumn` in excelize child order: customFilters,
+  ## filters, colorFilter, dynamicFilter, iconFilter, top10.
+  var attrs = xlsxAttr("colId", $c.colId)
+  if c.hiddenButton: attrs.add xlsxAttr("hiddenButton", "1")
+  if c.showButton: attrs.add xlsxAttr("showButton", "1")
+  let hasChild = c.hasCustomFilters or c.hasFilters or c.hasColorFilter or
+    c.hasDynamicFilter or c.hasIconFilter or c.hasTop10
+  if not hasChild:
+    e.emptyTag("filterColumn", attrs)
+    return
+  e.openTag("filterColumn", attrs)
+  if c.hasCustomFilters:
+    var cattrs = ""
+    if c.customFilters.andJoin: cattrs.add xlsxAttr("and", "1")
+    if c.customFilters.filters.len == 0:
+      e.emptyTag("customFilters", cattrs)
+    else:
+      e.openTag("customFilters", cattrs)
+      for f in c.customFilters.filters:
+        var fattrs = ""
+        if f.operator != "": fattrs.add xlsxAttr("operator", f.operator)
+        if f.val != "": fattrs.add xlsxAttr("val", f.val)
+        e.emptyTag("customFilter", fattrs)
+      e.closeTag("customFilters")
+  if c.hasFilters:
+    var fattrs = ""
+    if c.filters.blank: fattrs.add xlsxAttr("blank", "1")
+    if c.filters.calendarType != "":
+      fattrs.add xlsxAttr("calendarType", c.filters.calendarType)
+    if c.filters.filters.len == 0 and c.filters.dateGroupItems.len == 0:
+      e.emptyTag("filters", fattrs)
+    else:
+      e.openTag("filters", fattrs)
+      for f in c.filters.filters:
+        e.emptyTag("filter", xlsxAttr("val", f.val))
+      for d in c.filters.dateGroupItems:
+        var dattrs = ""
+        if d.dateTimeGrouping != "":
+          dattrs.add xlsxAttr("dateTimeGrouping", d.dateTimeGrouping)
+        if d.day != 0: dattrs.add xlsxAttr("day", $d.day)
+        if d.hour != 0: dattrs.add xlsxAttr("hour", $d.hour)
+        if d.minute != 0: dattrs.add xlsxAttr("minute", $d.minute)
+        if d.month != 0: dattrs.add xlsxAttr("month", $d.month)
+        if d.second != 0: dattrs.add xlsxAttr("second", $d.second)
+        if d.year != 0: dattrs.add xlsxAttr("year", $d.year)
+        e.emptyTag("dateGroupItem", dattrs)
+      e.closeTag("filters")
+  if c.hasColorFilter:
+    e.emptyTag("colorFilter",
+      xlsxAttr("cellColor", if c.colorFilter.cellColor: "1" else: "0") &
+      xlsxAttr("dxfId", $c.colorFilter.dxfId))
+  if c.hasDynamicFilter:
+    var dattrs = ""
+    if c.dynamicFilter.filterType != "":
+      dattrs.add xlsxAttr("type", c.dynamicFilter.filterType)
+    if c.dynamicFilter.val != 0.0:
+      dattrs.add xlsxAttr("val", $c.dynamicFilter.val)
+    if c.dynamicFilter.valIso != "":
+      dattrs.add xlsxAttr("valIso", c.dynamicFilter.valIso)
+    if c.dynamicFilter.maxValIso != "":
+      dattrs.add xlsxAttr("maxValIso", c.dynamicFilter.maxValIso)
+    e.emptyTag("dynamicFilter", dattrs)
+  if c.hasIconFilter:
+    var iattrs = xlsxAttr("iconId", $c.iconFilter.iconId)
+    if c.iconFilter.iconSet != "":
+      iattrs.add xlsxAttr("iconSet", c.iconFilter.iconSet)
+    e.emptyTag("iconFilter", iattrs)
+  if c.hasTop10:
+    var tattrs = ""
+    if c.top10.filterVal != 0.0:
+      tattrs.add xlsxAttr("filterVal", $c.top10.filterVal)
+    if c.top10.percent: tattrs.add xlsxAttr("percent", "1")
+    tattrs.add xlsxAttr("top", if c.top10.top: "1" else: "0")
+    if c.top10.val != 0.0: tattrs.add xlsxAttr("val", $c.top10.val)
+    e.emptyTag("top10", tattrs)
+  e.closeTag("filterColumn")
+
+proc writeAutoFilter(e: var XlsxEmit, af: XlsxAutoFilter) =
+  ## `<autoFilter>` element (reader inverse in `sheet.nim`).
+  if af.columns.len == 0:
+    e.emptyTag("autoFilter", xlsxAttr("ref", af.`ref`))
+    return
+  e.openTag("autoFilter", xlsxAttr("ref", af.`ref`))
+  for c in af.columns:
+    e.writeFilterColumn(c)
+  e.closeTag("autoFilter")
+
 proc writeBreaks(e: var XlsxEmit, tag: string, breaks: XlsxBreaks) =
   ## `<rowBreaks>`/`<colBreaks>` with computed count; a stored
   ## manualBreakCount of 0 recomputes from `man` flags.
@@ -1484,11 +1663,67 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
       e.writeCell(doc, col, row, s.cells[key])
     e.closeTag("row")
   e.closeTag("sheetData")
+  e.writePreserved(s, "sheetCalcPr")
+  if s.hasSheetProtection:
+    let sp = s.sheetProtection
+    var sattrs = ""
+    if sp.algorithmName != "": sattrs.add xlsxAttr("algorithmName", sp.algorithmName)
+    if sp.password != "": sattrs.add xlsxAttr("password", sp.password)
+    if sp.hashValue != "": sattrs.add xlsxAttr("hashValue", sp.hashValue)
+    if sp.saltValue != "": sattrs.add xlsxAttr("saltValue", sp.saltValue)
+    if sp.spinCount != 0: sattrs.add xlsxAttr("spinCount", $sp.spinCount)
+    if sp.sheet: sattrs.add xlsxAttr("sheet", "1")
+    if sp.objects: sattrs.add xlsxAttr("objects", "1")
+    if sp.scenarios: sattrs.add xlsxAttr("scenarios", "1")
+    if sp.formatCells: sattrs.add xlsxAttr("formatCells", "1")
+    if sp.formatColumns: sattrs.add xlsxAttr("formatColumns", "1")
+    if sp.formatRows: sattrs.add xlsxAttr("formatRows", "1")
+    if sp.insertColumns: sattrs.add xlsxAttr("insertColumns", "1")
+    if sp.insertRows: sattrs.add xlsxAttr("insertRows", "1")
+    if sp.insertHyperlinks: sattrs.add xlsxAttr("insertHyperlinks", "1")
+    if sp.deleteColumns: sattrs.add xlsxAttr("deleteColumns", "1")
+    if sp.deleteRows: sattrs.add xlsxAttr("deleteRows", "1")
+    if sp.selectLockedCells: sattrs.add xlsxAttr("selectLockedCells", "1")
+    if sp.sort: sattrs.add xlsxAttr("sort", "1")
+    if sp.autoFilter: sattrs.add xlsxAttr("autoFilter", "1")
+    if sp.pivotTables: sattrs.add xlsxAttr("pivotTables", "1")
+    if sp.selectUnlockedCells:
+      sattrs.add xlsxAttr("selectUnlockedCells", "1")
+    e.emptyTag("sheetProtection", sattrs)
+  e.writePreserved(s, "protectedRanges")
+  e.writePreserved(s, "scenarios")
+  if s.hasAutoFilter:
+    e.writeAutoFilter(s.autoFilter)
+  if s.hasSortState:
+    var sattrs = ""
+    if s.sortState.columnSort: sattrs.add xlsxAttr("columnSort", "1")
+    if s.sortState.caseSensitive:
+      sattrs.add xlsxAttr("caseSensitive", "1")
+    if s.sortState.sortMethod != "":
+      sattrs.add xlsxAttr("sortMethod", s.sortState.sortMethod)
+    sattrs.add xlsxAttr("ref", s.sortState.`ref`)
+    if s.sortState.conditionsXml == "":
+      e.emptyTag("sortState", sattrs)
+    else:
+      e.openTag("sortState", sattrs)
+      e.addRaw(s.sortState.conditionsXml)
+      e.closeTag("sortState")
+  e.writePreserved(s, "dataConsolidate")
+  e.writePreserved(s, "customSheetViews")
   if s.merges.len > 0:
     e.openTag("mergeCells", xlsxAttr("count", $s.merges.len))
     for m in s.merges:
       e.emptyTag("mergeCell", xlsxAttr("ref", m.`ref`))
     e.closeTag("mergeCells")
+  if s.hasPhoneticPr:
+    var pattrs = ""
+    if s.phoneticPr.alignment != "":
+      pattrs.add xlsxAttr("alignment", s.phoneticPr.alignment)
+    if s.phoneticPr.hasFontId:
+      pattrs.add xlsxAttr("fontId", $s.phoneticPr.fontId)
+    if s.phoneticPr.phoneticType != "":
+      pattrs.add xlsxAttr("type", s.phoneticPr.phoneticType)
+    e.emptyTag("phoneticPr", pattrs)
   if s.conditionalFormats.len > 0:
     for b in s.conditionalFormats:
       e.openTag("conditionalFormatting", xlsxAttr("sqref", b.sqref))
@@ -1613,6 +1848,56 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
     e.writeBreaks("rowBreaks", s.rowBreaks)
   if s.hasColBreaks:
     e.writeBreaks("colBreaks", s.colBreaks)
+  e.writePreserved(s, "customSheetProps")
+  e.writePreserved(s, "cellWatches")
+  if s.hasIgnoredErrors:
+    if s.ignoredErrors.len == 0:
+      e.emptyTag("ignoredErrors")
+    else:
+      e.openTag("ignoredErrors")
+      for er in s.ignoredErrors:
+        var eattrs = xlsxAttr("sqref", er.sqref)
+        if er.evalError: eattrs.add xlsxAttr("evalError", "1")
+        if er.twoDigitTextYear: eattrs.add xlsxAttr("twoDigitTextYear", "1")
+        if er.numberStoredAsText:
+          eattrs.add xlsxAttr("numberStoredAsText", "1")
+        if er.formula: eattrs.add xlsxAttr("formula", "1")
+        if er.formulaRange: eattrs.add xlsxAttr("formulaRange", "1")
+        if er.unlockedFormula: eattrs.add xlsxAttr("unlockedFormula", "1")
+        if er.emptyCellReference:
+          eattrs.add xlsxAttr("emptyCellReference", "1")
+        if er.listDataValidation:
+          eattrs.add xlsxAttr("listDataValidation", "1")
+        if er.calculatedColumn:
+          eattrs.add xlsxAttr("calculatedColumn", "1")
+        e.emptyTag("ignoredError", eattrs)
+      e.closeTag("ignoredErrors")
+  e.writePreserved(s, "smartTags")
+  if s.drawingRid != "":
+    e.emptyTag("drawing", xlsxAttr("r:id", s.drawingRid))
+  if s.legacyDrawingRid != "":
+    e.emptyTag("legacyDrawing", xlsxAttr("r:id", s.legacyDrawingRid))
+  if s.legacyDrawingHfRid != "":
+    e.emptyTag("legacyDrawingHF", xlsxAttr("r:id", s.legacyDrawingHfRid))
+  e.writePreserved(s, "drawingHF")
+  if s.pictureRid != "":
+    e.emptyTag("picture", xlsxAttr("r:id", s.pictureRid))
+  e.writePreserved(s, "oleObjects")
+  e.writePreserved(s, "controls")
+  e.writePreserved(s, "webPublishItems")
+  e.writePreserved(s, "AlternateContent")
+  if s.hasTableParts:
+    var tattrs = ""
+    if s.tableParts.len > 0:
+      tattrs.add xlsxAttr("count", $s.tableParts.len)
+    if s.tableParts.len == 0:
+      e.emptyTag("tableParts", tattrs)
+    else:
+      e.openTag("tableParts", tattrs)
+      for rid in s.tableParts:
+        e.emptyTag("tablePart", xlsxAttr("r:id", rid))
+      e.closeTag("tableParts")
+  e.writePreserved(s, "extLst")
   e.closeTag("worksheet")
 
 proc writeSheetRelsXml(e: var XlsxEmit, s: XlsxWSheet): bool =
@@ -2778,6 +3063,40 @@ proc openXlsxForEditBytes*(data: seq[byte],
         s.colBreaks
       result.sheets[result.sheetIdx[name.toLowerAscii()]].hasColBreaks =
         s.hasColBreaks
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].autoFilter =
+        s.autoFilter
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasAutoFilter =
+        s.hasAutoFilter
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].sortState =
+        s.sortState
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasSortState =
+        s.hasSortState
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].sheetProtection =
+        s.sheetProtection
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasSheetProtection =
+        s.hasSheetProtection
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].phoneticPr =
+        s.phoneticPr
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasPhoneticPr =
+        s.hasPhoneticPr
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].ignoredErrors =
+        s.ignoredErrors
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasIgnoredErrors =
+        s.hasIgnoredErrors
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].drawingRid =
+        s.drawingRid
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].legacyDrawingRid =
+        s.legacyDrawingRid
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].legacyDrawingHfRid =
+        s.legacyDrawingHfRid
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].pictureRid =
+        s.pictureRid
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].tableParts =
+        s.tableParts
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasTableParts =
+        s.hasTableParts
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].preserved =
+        s.preserved
       for row in s.rows:
         for c in row.cells:
           result.hydrateCell(f, name, c)

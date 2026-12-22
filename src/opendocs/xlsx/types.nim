@@ -575,6 +575,146 @@ type
     brks*: seq[XlsxBrk]
     manualBreakCount*: int ## stored attr, 0 = recompute from `man`
 
+  XlsxCustomFilter* = object
+    ## One `customFilter` criterion (operator + value).
+    operator*: string
+    val*: string
+
+  XlsxCustomFilters* = object
+    ## `customFilters` group (excelize `xlsxCustomFilters` parity).
+    andJoin*: bool ## `and` attr: true = AND, false/absent = OR
+    filters*: seq[XlsxCustomFilter]
+
+  XlsxFilterItem* = object
+    ## One picked filter value (`filters/filter` element).
+    val*: string
+
+  XlsxDateGroupItem* = object
+    ## One `dateGroupItem` (excelize `xlsxDateGroupItem` parity).
+    dateTimeGrouping*: string
+    day*: int
+    hour*: int
+    minute*: int
+    month*: int
+    second*: int
+    year*: int
+
+  XlsxFilters* = object
+    ## `filters` picked-values block (excelize `xlsxFilters` parity).
+    blank*: bool
+    calendarType*: string
+    filters*: seq[XlsxFilterItem]
+    dateGroupItems*: seq[XlsxDateGroupItem]
+
+  XlsxColorFilter* = object
+    ## `colorFilter` (excelize `xlsxColorFilter` parity).
+    cellColor*: bool ## true = fill color, false = font color
+    dxfId*: int
+
+  XlsxDynamicFilter* = object
+    ## `dynamicFilter` (excelize `xlsxDynamicFilter` parity).
+    filterType*: string ## "today", "aboveAverage", ...
+    val*: float
+    valIso*: string
+    maxValIso*: string
+
+  XlsxIconFilter* = object
+    ## `iconFilter` (excelize `xlsxIconFilter` parity).
+    iconId*: int
+    iconSet*: string
+
+  XlsxTop10Filter* = object
+    ## AutoFilter `top10` (excelize `xlsxTop10` parity; distinct from
+    ## the conditional-formatting top10 rule attrs).
+    filterVal*: float
+    percent*: bool
+    top*: bool
+    val*: float
+
+  XlsxFilterColumn* = object
+    ## One `filterColumn` (excelize `xlsxFilterColumn` parity).
+    colId*: int
+    hiddenButton*: bool
+    showButton*: bool
+    customFilters*: XlsxCustomFilters
+    hasCustomFilters*: bool
+    filters*: XlsxFilters
+    hasFilters*: bool
+    colorFilter*: XlsxColorFilter
+    hasColorFilter*: bool
+    dynamicFilter*: XlsxDynamicFilter
+    hasDynamicFilter*: bool
+    iconFilter*: XlsxIconFilter
+    hasIconFilter*: bool
+    top10*: XlsxTop10Filter
+    hasTop10*: bool
+
+  XlsxAutoFilter* = object
+    ## `autoFilter` range plus per-column criteria (excelize parity).
+    `ref`*: string
+    columns*: seq[XlsxFilterColumn]
+
+  XlsxSortState* = object
+    ## `sortState` attrs plus raw condition children XML (excelize
+    ## keeps conditions as inner XML, `Content`).
+    columnSort*: bool
+    caseSensitive*: bool
+    sortMethod*: string
+    `ref`*: string
+    conditionsXml*: string ## serialized `sortCondition` children
+
+  XlsxSheetProtection* = object
+    ## `sheetProtection` (excelize `xlsxSheetProtection` parity).
+    ## Boolean attrs mean "locked down" when true (the operation is
+    ## disallowed); writers emit true flags only.
+    algorithmName*: string
+    password*: string ## stored verbatim (plain or pre-hashed)
+    hashValue*: string
+    saltValue*: string
+    spinCount*: int
+    sheet*: bool
+    objects*: bool
+    scenarios*: bool
+    formatCells*: bool
+    formatColumns*: bool
+    formatRows*: bool
+    insertColumns*: bool
+    insertRows*: bool
+    insertHyperlinks*: bool
+    deleteColumns*: bool
+    deleteRows*: bool
+    selectLockedCells*: bool
+    sort*: bool
+    autoFilter*: bool
+    pivotTables*: bool
+    selectUnlockedCells*: bool
+
+  XlsxPhoneticPr* = object
+    ## `phoneticPr` (excelize `xlsxPhoneticPr` parity).
+    alignment*: string
+    fontId*: int
+    hasFontId*: bool
+    phoneticType*: string
+
+  XlsxIgnoredError* = object
+    ## One `ignoredError` range flag set (excelize parity).
+    sqref*: string
+    evalError*: bool
+    twoDigitTextYear*: bool
+    numberStoredAsText*: bool
+    formula*: bool
+    formulaRange*: bool
+    unlockedFormula*: bool
+    emptyCellReference*: bool
+    listDataValidation*: bool
+    calculatedColumn*: bool
+
+  XlsxPreservedElement* = object
+    ## An unmodeled worksheet child carried as serialized XML
+    ## (excelize `xlsxInnerXML` parity for long-tail elements).
+    tag*: string ## local element name (schema slot)
+    xml*: string ## serialized element, re-emitted verbatim
+
   XlsxSheet* = object
     name*: string
     sheetId*: int
@@ -604,6 +744,23 @@ type
     hasRowBreaks*: bool
     colBreaks*: XlsxBreaks ## parsed `<colBreaks>`
     hasColBreaks*: bool
+    autoFilter*: XlsxAutoFilter ## parsed `<autoFilter>`
+    hasAutoFilter*: bool
+    sortState*: XlsxSortState ## parsed `<sortState>`
+    hasSortState*: bool
+    sheetProtection*: XlsxSheetProtection ## parsed `<sheetProtection>`
+    hasSheetProtection*: bool
+    phoneticPr*: XlsxPhoneticPr ## parsed `<phoneticPr>`
+    hasPhoneticPr*: bool
+    ignoredErrors*: seq[XlsxIgnoredError] ## parsed `<ignoredErrors>`
+    hasIgnoredErrors*: bool
+    drawingRid*: string ## `<drawing r:id>`, "" when absent
+    legacyDrawingRid*: string ## `<legacyDrawing r:id>`
+    legacyDrawingHfRid*: string ## `<legacyDrawingHF r:id>`
+    pictureRid*: string ## `<picture r:id>` (background image)
+    tableParts*: seq[string] ## `<tableParts>` r:ids in file order
+    hasTableParts*: bool
+    preserved*: seq[XlsxPreservedElement] ## inner-XML carry slots
     cols*: seq[XlsxCol] ## in file order; last matching range wins
     defaultColWidth*: float
     hasDefaultColWidth*: bool

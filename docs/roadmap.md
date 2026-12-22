@@ -38,6 +38,7 @@ Todo:
 - XLSX writer W3+ P1 done (color specs, gradient authoring, dxfs/CF/DV, row/col styles)
 - XLSX writer W3+ P2a done (sheetPr/sheetViews/sheetFormatPr, workbook structs, sheet state, calcPr)
 - XLSX writer W3+ P2b done (printOptions, pageSetup/margins, headerFooter, breaks)
+- XLSX writer W3+ P2c done (sheetProtection, autoFilter/sortState, drawing/table refs, preserved inner XML)
 - [x] XLSX Phase D (read-only OLE for `vbaProject.bin`: ole2 reader, VBA listing, extension consistency)
 - [ ] OLE decryption (password-protected workbooks raise a distinct error; ECMA-376 decrypt deferred)
 - PPTX read + write

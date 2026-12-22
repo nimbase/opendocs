@@ -290,6 +290,59 @@ proc parseDataValidation(n: XmlNode): XlsxDataValidation =
   let f2 = firstChildL(n, "formula2")
   if f2 != nil: result.formula2 = childText(f2)
 
+proc parseFilterColumn(n: XmlNode): XlsxFilterColumn =
+  ## One `filterColumn` with its criteria children (excelize
+  ## `xlsxFilterColumn` parity).
+  result.colId = intAttr(n, "colId", 0)
+  result.hiddenButton = boolAttr(n, "hiddenButton")
+  result.showButton = boolAttr(n, "showButton")
+  let cf = firstChildL(n, "customFilters")
+  if cf != nil:
+    result.hasCustomFilters = true
+    result.customFilters.andJoin = boolAttr(cf, "and")
+    for fnode in childElemsL(cf, "customFilter"):
+      result.customFilters.filters.add XlsxCustomFilter(
+        operator: optAttr(fnode, "operator"), val: optAttr(fnode, "val"))
+  let fl = firstChildL(n, "filters")
+  if fl != nil:
+    result.hasFilters = true
+    result.filters.blank = boolAttr(fl, "blank")
+    result.filters.calendarType = optAttr(fl, "calendarType")
+    for fnode in childElemsL(fl, "filter"):
+      result.filters.filters.add XlsxFilterItem(val: optAttr(fnode, "val"))
+    for dnode in childElemsL(fl, "dateGroupItem"):
+      result.filters.dateGroupItems.add XlsxDateGroupItem(
+        dateTimeGrouping: optAttr(dnode, "dateTimeGrouping"),
+        day: intAttr(dnode, "day", 0), hour: intAttr(dnode, "hour", 0),
+        minute: intAttr(dnode, "minute", 0),
+        month: intAttr(dnode, "month", 0),
+        second: intAttr(dnode, "second", 0),
+        year: intAttr(dnode, "year", 0))
+  let colorNode = firstChildL(n, "colorFilter")
+  if colorNode != nil:
+    result.hasColorFilter = true
+    result.colorFilter.cellColor = boolAttr(colorNode, "cellColor")
+    result.colorFilter.dxfId = intAttr(colorNode, "dxfId", 0)
+  let dynNode = firstChildL(n, "dynamicFilter")
+  if dynNode != nil:
+    result.hasDynamicFilter = true
+    result.dynamicFilter.filterType = optAttr(dynNode, "type")
+    result.dynamicFilter.val = floatAttr(dynNode, "val", 0.0)
+    result.dynamicFilter.valIso = optAttr(dynNode, "valIso")
+    result.dynamicFilter.maxValIso = optAttr(dynNode, "maxValIso")
+  let iconNode = firstChildL(n, "iconFilter")
+  if iconNode != nil:
+    result.hasIconFilter = true
+    result.iconFilter.iconId = intAttr(iconNode, "iconId", 0)
+    result.iconFilter.iconSet = optAttr(iconNode, "iconSet")
+  let topNode = firstChildL(n, "top10")
+  if topNode != nil:
+    result.hasTop10 = true
+    result.top10.filterVal = floatAttr(topNode, "filterVal", 0.0)
+    result.top10.percent = boolAttr(topNode, "percent")
+    result.top10.top = boolAttr(topNode, "top")
+    result.top10.val = floatAttr(topNode, "val", 0.0)
+
 proc parseSheet(f: XlsxFile, name: string): XlsxSheet =
   ## Parse and cache one sheet. Chartsheets (non-`worksheet` roots) fail
   ## loudly; chartsheet support is a later phase.
@@ -580,6 +633,97 @@ proc parseSheet(f: XlsxFile, name: string): XlsxSheet =
     else:
       result.hasColBreaks = true
       result.colBreaks = breaks
+  let protNode = firstChildL(root, "sheetProtection")
+  result.hasSheetProtection = protNode != nil
+  if protNode != nil:
+    result.sheetProtection.algorithmName = optAttr(protNode, "algorithmName")
+    result.sheetProtection.password = optAttr(protNode, "password")
+    result.sheetProtection.hashValue = optAttr(protNode, "hashValue")
+    result.sheetProtection.saltValue = optAttr(protNode, "saltValue")
+    result.sheetProtection.spinCount = intAttr(protNode, "spinCount", 0)
+    result.sheetProtection.sheet = boolAttr(protNode, "sheet")
+    result.sheetProtection.objects = boolAttr(protNode, "objects")
+    result.sheetProtection.scenarios = boolAttr(protNode, "scenarios")
+    result.sheetProtection.formatCells = boolAttr(protNode, "formatCells")
+    result.sheetProtection.formatColumns = boolAttr(protNode,
+      "formatColumns")
+    result.sheetProtection.formatRows = boolAttr(protNode, "formatRows")
+    result.sheetProtection.insertColumns = boolAttr(protNode,
+      "insertColumns")
+    result.sheetProtection.insertRows = boolAttr(protNode, "insertRows")
+    result.sheetProtection.insertHyperlinks = boolAttr(protNode,
+      "insertHyperlinks")
+    result.sheetProtection.deleteColumns = boolAttr(protNode,
+      "deleteColumns")
+    result.sheetProtection.deleteRows = boolAttr(protNode, "deleteRows")
+    result.sheetProtection.selectLockedCells = boolAttr(protNode,
+      "selectLockedCells")
+    result.sheetProtection.sort = boolAttr(protNode, "sort")
+    result.sheetProtection.autoFilter = boolAttr(protNode, "autoFilter")
+    result.sheetProtection.pivotTables = boolAttr(protNode, "pivotTables")
+    result.sheetProtection.selectUnlockedCells = boolAttr(protNode,
+      "selectUnlockedCells")
+  let afNode = firstChildL(root, "autoFilter")
+  result.hasAutoFilter = afNode != nil
+  if afNode != nil:
+    result.autoFilter.`ref` = optAttr(afNode, "ref")
+    for cn in childElemsL(afNode, "filterColumn"):
+      result.autoFilter.columns.add parseFilterColumn(cn)
+  let ssNode = firstChildL(root, "sortState")
+  result.hasSortState = ssNode != nil
+  if ssNode != nil:
+    result.sortState.columnSort = boolAttr(ssNode, "columnSort")
+    result.sortState.caseSensitive = boolAttr(ssNode, "caseSensitive")
+    result.sortState.sortMethod = optAttr(ssNode, "sortMethod")
+    result.sortState.`ref` = optAttr(ssNode, "ref")
+    for child in ssNode.children:
+      if child.kind == xnElement:
+        result.sortState.conditionsXml.add toXml(child)
+  let ppNode = firstChildL(root, "phoneticPr")
+  result.hasPhoneticPr = ppNode != nil
+  if ppNode != nil:
+    result.phoneticPr.alignment = optAttr(ppNode, "alignment")
+    let (hasFid, fid) =
+      try: optIntAttr(ppNode, "fontId")
+      except ValueError as e:
+        raise newException(XlsxError, e.msg & " in " & part)
+    result.phoneticPr.hasFontId = hasFid
+    result.phoneticPr.fontId = fid
+    result.phoneticPr.phoneticType = optAttr(ppNode, "type")
+  let ieNode = firstChildL(root, "ignoredErrors")
+  result.hasIgnoredErrors = ieNode != nil
+  if ieNode != nil:
+    for en in childElemsL(ieNode, "ignoredError"):
+      result.ignoredErrors.add XlsxIgnoredError(
+        sqref: optAttr(en, "sqref"),
+        evalError: boolAttr(en, "evalError"),
+        twoDigitTextYear: boolAttr(en, "twoDigitTextYear"),
+        numberStoredAsText: boolAttr(en, "numberStoredAsText"),
+        formula: boolAttr(en, "formula"),
+        formulaRange: boolAttr(en, "formulaRange"),
+        unlockedFormula: boolAttr(en, "unlockedFormula"),
+        emptyCellReference: boolAttr(en, "emptyCellReference"),
+        listDataValidation: boolAttr(en, "listDataValidation"),
+        calculatedColumn: boolAttr(en, "calculatedColumn"))
+  result.drawingRid = optAttr(firstChildL(root, "drawing"), "r:id")
+  result.legacyDrawingRid = optAttr(firstChildL(root, "legacyDrawing"),
+    "r:id")
+  result.legacyDrawingHfRid = optAttr(firstChildL(root, "legacyDrawingHF"),
+    "r:id")
+  result.pictureRid = optAttr(firstChildL(root, "picture"), "r:id")
+  let tpNode = firstChildL(root, "tableParts")
+  result.hasTableParts = tpNode != nil
+  if tpNode != nil:
+    for tp in childElemsL(tpNode, "tablePart"):
+      result.tableParts.add optAttr(tp, "r:id")
+  for slot in ["sheetCalcPr", "protectedRanges", "scenarios",
+      "dataConsolidate", "customSheetViews", "customSheetProps",
+      "cellWatches", "smartTags", "oleObjects", "controls",
+      "webPublishItems", "AlternateContent", "drawingHF", "extLst"]:
+    let slotNode = firstChildL(root, slot)
+    if slotNode != nil:
+      result.preserved.add XlsxPreservedElement(tag: slot,
+        xml: toXml(slotNode))
 
 proc getSheet*(f: XlsxFile, name: string): XlsxSheet =
   ## Parsed sheet by (any-case) name, cached after first parse.
