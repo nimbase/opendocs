@@ -267,8 +267,26 @@ instead of dropping:
   (`customPropsTyped`); the string table overlays only values the
   caller actually changed.
 
-See `tests/t_xlsx_write.nim` (60/60: W1 cells, W2 extras, W3 styles,
+## W3+ P3 edit operations
+
+- `clearCell(doc, sheet, ref)` removes one cell (absent cells fail
+  loudly; string SST total decrements).
+- `removeMerge(doc, sheet, ref)` removes by bounds in any corner
+  spelling; `removeHyperlink(doc, sheet, ref): int` removes by exact
+  stored ref and returns the count. Absent targets fail loudly.
+- `removeSheet(doc, sheet)` drops the sheet with its scoped defined
+  names and carried sheet rels (sheet-owned parts stay orphaned in
+  `rawParts`); `activeTab` follows the previously active sheet or
+  resets to 0. Removing the last sheet fails loudly.
+- `renameSheet(doc, sheet, newName)` validates like `addSheet`,
+  follows scoped defined-name scopes, and rewrites internal
+  hyperlink location prefixes (plain or quoted). Formula and
+  defined-name *text* references are not rewritten.
+- `moveSheet(doc, sheet, newIndex)` reorders workbook sheets;
+  `activeTab` follows the active sheet.
+
+See `tests/t_xlsx_write.nim` (66/66: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
-P2c sheet extras, P2d package graph).
+P2c sheet extras, P2d package graph, P3 edit ops).

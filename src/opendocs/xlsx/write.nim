@@ -27,7 +27,9 @@
 ## sortState, drawing/table refs, and inner-XML preserved slots,
 ## with full schema-order worksheet emission. W3+ P2d adds the
 ## remaining workbook structs and package-graph (rels/content-types)
-## preservation with id-collision-safe merging.
+## preservation with id-collision-safe merging. W3+ P3 adds edit
+## operations (clearCell, removeMerge/Hyperlink, sheet remove/
+## rename/reorder).
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -1226,6 +1228,156 @@ proc setColStyle*(doc: var XlsxDoc, sheet: string, minCol, maxCol,
     let (col, _) = keyColRow(key)
     if col >= minCol and col <= maxCol:
       cell.styleIdx = styleIdx
+
+# ------------------------------------------------------- W3+: edit ops (P3)
+
+proc rebuildSheetIdx(doc: var XlsxDoc) =
+  doc.sheetIdx = initTable[string, int]()
+  for i, s in doc.sheets:
+    doc.sheetIdx[s.name.toLowerAscii()] = i
+
+proc clearCell*(doc: var XlsxDoc, sheet, cellRef: string) =
+  ## Remove one cell (value, formula, style). Absent cells and
+  ## unknown sheets fail loudly. The interned SST entry stays (it is
+  ## unreferenced); `sstTotal` decrements for string cells.
+  let si = doc.sheetIndex(sheet)
+  let (col, row) = splitCellRef(cellRef)
+  let key = cellKey(col, row)
+  if not doc.sheets[si].cells.hasKey(key):
+    raise newException(XlsxError, "no such cell to clear: " & cellRef)
+  if doc.sheets[si].cells[key].kind == wckString and doc.sstTotal > 0:
+    dec doc.sstTotal
+  doc.sheets[si].cells.del(key)
+
+proc removeMerge*(doc: var XlsxDoc, sheet, mergeRef: string) =
+  ## Remove a merged range by bounds (any corner spelling). Cell
+  ## values in the range stay. Absent merges fail loudly.
+  let (firstCol, firstRow, lastCol, lastRow) =
+    parseMergeBounds(mergeRef, "removeMerge")
+  let si = doc.sheetIndex(sheet)
+  var kept: seq[XlsxMerge] = @[]
+  var removed = false
+  for m in doc.sheets[si].merges:
+    if m.firstCol == firstCol and m.firstRow == firstRow and
+        m.lastCol == lastCol and m.lastRow == lastRow:
+      removed = true
+    else:
+      kept.add m
+  if not removed:
+    raise newException(XlsxError, "no such merge range: " & mergeRef)
+  doc.sheets[si].merges = kept
+
+proc removeHyperlink*(doc: var XlsxDoc, sheet, cellRef: string): int =
+  ## Remove every hyperlink stored under one exact ref (cell or range
+  ## spelling as authored). Returns the count removed; zero matches
+  ## fail loudly.
+  let si = doc.sheetIndex(sheet)
+  var kept: seq[XlsxHyperlink] = @[]
+  for h in doc.sheets[si].hyperlinks:
+    if h.cell != cellRef: kept.add h
+  result = doc.sheets[si].hyperlinks.len - kept.len
+  if result == 0:
+    raise newException(XlsxError, "no such hyperlink: " & cellRef)
+  doc.sheets[si].hyperlinks = kept
+
+proc removeSheet*(doc: var XlsxDoc, sheet: string) =
+  ## Remove a sheet by name. Sheet-scoped defined names and the
+  ## sheet's carried relationships drop with it; parts owned by the
+  ## sheet (drawings/tables) stay in `rawParts` orphaned (hosts
+  ## ignore unreferenced parts). Removing the last sheet, or an
+  ## unknown sheet, fails loudly. `activeTab` follows the previously
+  ## active sheet, or resets to 0 when it was removed.
+  let idx = doc.sheetIndex(sheet)
+  if doc.sheets.len <= 1:
+    raise newException(XlsxError, "cannot remove the only sheet")
+  var activeName = ""
+  var hasActive = false
+  if doc.bookViews.len > 0 and doc.bookViews[0].hasActiveTab and
+      doc.bookViews[0].activeTab >= 0 and
+      doc.bookViews[0].activeTab < doc.sheets.len:
+    hasActive = true
+    activeName = doc.sheets[doc.bookViews[0].activeTab].name
+  let removed = doc.sheets[idx]
+  var kept: seq[XlsxWSheet] = @[]
+  for i, s in doc.sheets:
+    if i != idx: kept.add s
+  doc.sheets = kept
+  doc.rebuildSheetIdx()
+  var names: seq[XlsxDefinedName] = @[]
+  for dn in doc.definedNames:
+    if dn.scope.cmpIgnoreCase(removed.name) != 0:
+      names.add dn
+  doc.definedNames = names
+  doc.packageRels.del("xl/worksheets/sheet" & $removed.sheetId & ".xml")
+  if hasActive:
+    doc.bookViews[0].activeTab = if activeName == removed.name: 0
+      else: doc.sheetIdx[activeName.toLowerAscii()]
+    for i, s in doc.sheets.mpairs:
+      if s.views.len > 0:
+        s.views[0].tabSelected = i == doc.bookViews[0].activeTab
+
+proc renameSheet*(doc: var XlsxDoc, sheet, newName: string) =
+  ## Rename a sheet. Sheet-scoped defined names follow; internal
+  ## hyperlink locations pointing at the old name (plain or quoted
+  ## prefix) rewrite to the new name. Formula/defined-name *text*
+  ## references are not rewritten (documented limitation). Blank,
+  ## forbidden, overlong, and duplicate names fail loudly.
+  checkSheetName(newName)
+  let idx = doc.sheetIndex(sheet)
+  let oldName = doc.sheets[idx].name
+  for i, s in doc.sheets:
+    if i != idx and s.name.cmpIgnoreCase(newName) == 0:
+      raise newException(XlsxError, "duplicate sheet name: " & newName)
+  doc.sheets[idx].name = newName
+  doc.rebuildSheetIdx()
+  for dn in doc.definedNames.mitems:
+    if dn.scope.cmpIgnoreCase(oldName) == 0:
+      dn.scope = newName
+  let oldQuoted = "'" & oldName.replace("'", "''") & "'!"
+  let newQuoted = "'" & newName.replace("'", "''") & "'!"
+  let oldPlain = oldName & "!"
+  let newPlain = newName & "!"
+  for s in doc.sheets.mitems:
+    for h in s.hyperlinks.mitems:
+      if h.location.startsWith(oldQuoted):
+        h.location = newQuoted & h.location[oldQuoted.len .. ^1]
+      elif h.location.startsWith(oldPlain):
+        h.location = newPlain & h.location[oldPlain.len .. ^1]
+
+proc moveSheet*(doc: var XlsxDoc, sheet: string, newIndex: int) =
+  ## Reorder a sheet to a 0-based workbook position. `activeTab`
+  ## follows the previously active sheet. Defined-name sheet scope
+  ## is name-based and needs no adjustment (localSheetId recomputes
+  ## at write time). Out-of-range positions fail loudly.
+  let idx = doc.sheetIndex(sheet)
+  if newIndex < 0 or newIndex >= doc.sheets.len:
+    raise newException(XlsxError,
+      "sheet position out of range: " & $newIndex)
+  if newIndex == idx: return
+  var activeName = ""
+  var hasActive = false
+  if doc.bookViews.len > 0 and doc.bookViews[0].hasActiveTab and
+      doc.bookViews[0].activeTab >= 0 and
+      doc.bookViews[0].activeTab < doc.sheets.len:
+    hasActive = true
+    activeName = doc.sheets[doc.bookViews[0].activeTab].name
+  let moving = doc.sheets[idx]
+  var rest: seq[XlsxWSheet] = @[]
+  for i, s in doc.sheets:
+    if i != idx: rest.add s
+  var reordered: seq[XlsxWSheet] = @[]
+  for i, s in rest:
+    if i == newIndex: reordered.add moving
+    reordered.add s
+  if newIndex == rest.len:
+    reordered.add moving
+  doc.sheets = reordered
+  doc.rebuildSheetIdx()
+  if hasActive:
+    doc.bookViews[0].activeTab = doc.sheetIdx[activeName.toLowerAscii()]
+    for i, s in doc.sheets.mpairs:
+      if s.views.len > 0:
+        s.views[0].tabSelected = i == doc.bookViews[0].activeTab
 
 # ------------------------------------------------------------- serialization
 

@@ -1235,6 +1235,125 @@ suite "xlsx writer W3+ P2d package graph":
     check "Id=\"rIdC1\"" in rels
     check "docProps/thumbnail.jpeg" in rels
 
+suite "xlsx writer W3+ P3 edit ops":
+  test "clearCell removes values and fails loudly when absent":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "gone")
+    doc.setCellNum("Sheet1", "A2", 2.5)
+    check doc.sstTotal == 1
+    doc.clearCell("Sheet1", "A1")
+    check doc.sstTotal == 0
+    expect XlsxError:
+      doc.clearCell("Sheet1", "A1") # already gone
+    expect XlsxError:
+      doc.clearCell("Nope", "A2")
+    let f = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f.closeXlsx()
+    check f.getCellValue("Sheet1", "A1") == ""
+    check f.getCellValue("Sheet1", "A2") == "2.5"
+
+  test "removeMerge and removeHyperlink":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "top")
+    doc.addMerge("Sheet1", "A1:B2")
+    doc.addHyperlink("Sheet1", "A1", "https://example.com")
+    doc.addHyperlink("Sheet1", "C1", "https://nim-lang.org")
+    check doc.removeHyperlink("Sheet1", "C1") == 1
+    expect XlsxError:
+      discard doc.removeHyperlink("Sheet1", "C1")
+    doc.removeMerge("Sheet1", "B2:A1") # reversed spelling matches bounds
+    expect XlsxError:
+      doc.removeMerge("Sheet1", "A1:B2")
+    let f = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f.closeXlsx()
+    check not f.isMerged("Sheet1", "B2")
+    check f.getCellValue("Sheet1", "A1") == "top"
+    check f.getCellValue("Sheet1", "B2") == ""
+    let (found, link) = f.getCellHyperlink("Sheet1", "A1")
+    check found
+    check link.target == "https://example.com"
+    let (found2, _) = f.getCellHyperlink("Sheet1", "C1")
+    check not found2
+
+  test "removeSheet drops scoped names and fixes activeTab":
+    var doc = newXlsxDoc()
+    doc.addSheet("Second")
+    doc.addSheet("Third")
+    doc.setCellStr("Second", "A1", "two")
+    doc.addDefinedName("Everywhere", "Sheet1!$A$1")
+    doc.addDefinedName("Local", "Second!$A$1", scope = "Second")
+    doc.setActiveSheet("Third")
+    doc.removeSheet("Second")
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getSheetList() == @["Sheet1", "Third"]
+    let names = f.getDefinedNames()
+    check names.len == 1
+    check names[0].name == "Everywhere"
+    check f.bookViews[0].activeTab == 1 # Third followed the removal
+    expect XlsxError:
+      doc.removeSheet("Second") # already gone
+    var solo = newXlsxDoc()
+    expect XlsxError:
+      solo.removeSheet("Sheet1") # last sheet
+
+  test "removing the active sheet resets activeTab to 0":
+    var doc = newXlsxDoc()
+    doc.addSheet("Second")
+    doc.setActiveSheet("Second")
+    doc.removeSheet("Second")
+    let f = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f.closeXlsx()
+    check f.getSheetList() == @["Sheet1"]
+    check f.bookViews[0].activeTab == 0
+
+  test "renameSheet updates scope and hyperlink locations":
+    var doc = newXlsxDoc()
+    doc.addSheet("Second")
+    doc.setCellStr("Sheet1", "A1", "jump")
+    doc.setCellStr("Second", "A1", "target")
+    doc.addHyperlink("Sheet1", "A1", "", location = "Second!A1")
+    doc.addDefinedName("Local", "Second!$A$1", scope = "Second")
+    expect XlsxError:
+      doc.renameSheet("Second", "Sheet1") # duplicate
+    expect XlsxError:
+      doc.renameSheet("Second", "bad/name")
+    expect XlsxError:
+      doc.renameSheet("Nope", "Data")
+    doc.renameSheet("Second", "Data 2")
+    doc.setCellNum("Data 2", "B1", 7.0)
+    let f = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f.closeXlsx()
+    check f.getSheetList() == @["Sheet1", "Data 2"]
+    check f.getCellValue("Data 2", "B1") == "7"
+    let names = f.getDefinedNames()
+    check names[0].scope == "Data 2"
+    let (found, link) = f.getCellHyperlink("Sheet1", "A1")
+    check found
+    check link.location == "'Data 2'!A1" or link.location == "Data 2!A1"
+    check link.location.endsWith("!A1")
+    check "Data 2" in link.location
+
+  test "moveSheet reorders and activeTab follows":
+    var doc = newXlsxDoc()
+    doc.addSheet("Second")
+    doc.addSheet("Third")
+    doc.setCellStr("Third", "A1", "three")
+    doc.setActiveSheet("Second")
+    doc.moveSheet("Third", 0)
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getSheetList() == @["Third", "Sheet1", "Second"]
+    check f.getCellValue("Third", "A1") == "three"
+    check f.bookViews[0].activeTab == 2
+    expect XlsxError:
+      doc.moveSheet("Third", 3)
+    expect XlsxError:
+      doc.moveSheet("Nope", 0)
+    doc.moveSheet("Third", 0) # no-op at current position
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()
