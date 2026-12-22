@@ -44,8 +44,10 @@ type
 
 proc close*(sf: var ShapedFont) =
   ## Release the shaping context. Idempotent; safe on a zero value.
-  sf.parsed = nil
-  sf.shaper = nil
+  ## `default` rather than `nil`: harfnim >= 0.3 made SfntFont and
+  ## ShaperFont value objects, where nil assignment no longer compiles.
+  sf.parsed = default(hsfnt.SfntFont)
+  sf.shaper = default(hfont.ShaperFont)
   sf.upem = 0
 
 proc defaultFeatures(): seq[hfeat.Feature] =
