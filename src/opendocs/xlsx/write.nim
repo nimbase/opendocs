@@ -31,6 +31,7 @@
 ## operations (clearCell, removeMerge/Hyperlink, sheet remove/
 ## rename/reorder). W4a adds chartsheet carry-through on open-edit.
 ## W4b adds array/dataTable formula preservation and authoring.
+## W4c adds table (ListObject) authoring.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -130,6 +131,33 @@ type
     thickBot*: bool
     ph*: bool
 
+  XlsxTableColumn* = object
+    ## One table column name (authoring input; ids assign in order).
+    name*: string
+
+  XlsxTable* = object
+    ## Table (ListObject) authoring record (excelize `Table` parity).
+    ## `name` "" auto-assigns `Table<N>`; `columns` empty derives from
+    ## the header row. `partNum`/`tableId` assign in `addTable`.
+    name*: string
+    `ref`*: string ## range including header (and totals) rows
+    styleName*: string ## "" = no name attr (host default style)
+    showFirstColumn*: bool
+    showLastColumn*: bool
+    showColumnStripes*: bool
+    hasShowRowStripes*: bool
+    showRowStripes*: bool
+    hasShowHeaderRow*: bool
+    showHeaderRow*: bool
+    headerRowCount*: int
+    hasHeaderRowCount*: bool
+    totalsRowCount*: int
+    noAutoFilter*: bool ## suppress the generated `<autoFilter>`
+    autoFilterRef*: string ## "" = table ref adjusted for totals
+    columns*: seq[XlsxTableColumn]
+    partNum*: int ## assigned `xl/tables/table<N>.xml` number
+    tableId*: int ## assigned CT_Table id (mirrors partNum)
+
   XlsxWSheet* = object
     ## Builder sheet: name plus sparse cell map. Key packs a coordinate
     ## as `(row - 1) * XlsxMaxCols + (col - 1)` (fits int64, unique,
@@ -184,6 +212,7 @@ type
     pictureRid*: string ## `<picture r:id>` background image
     tableParts*: seq[string] ## `<tableParts>` r:ids
     hasTableParts*: bool
+    tables*: seq[XlsxTable] ## authored tables (generated parts)
     preserved*: seq[XlsxPreservedElement] ## inner-XML carry slots
 
   XlsxWriteOpts* = object
@@ -957,6 +986,126 @@ proc addTablePartRef*(doc: var XlsxDoc, sheet, rid: string) =
   let idx = doc.sheetIndex(sheet)
   doc.sheets[idx].hasTableParts = true
   doc.sheets[idx].tableParts.add rid
+
+proc tableHeaderRows(t: XlsxTable): int =
+  ## Resolved header row count: explicit showHeaderRow=false wins,
+  ## then headerRowCount, else the OOXML default of 1.
+  if t.hasShowHeaderRow and not t.showHeaderRow: 0
+  elif t.hasHeaderRowCount: t.headerRowCount
+  else: 1
+
+proc nextTableNum(doc: XlsxDoc): int =
+  ## Next free table part number past authored tables, carried raw
+  ## table parts, and carried table rel targets.
+  var maxN = 0
+  for s in doc.sheets:
+    for t in s.tables:
+      maxN = max(maxN, t.partNum)
+  for name in doc.rawParts.keys:
+    if name.startsWith("xl/tables/table") and name.endsWith(".xml"):
+      let mid = name["xl/tables/table".len ..< name.len - 4]
+      try: maxN = max(maxN, parseInt(mid))
+      except ValueError: discard
+  for owner, entries in doc.packageRels:
+    discard owner
+    for e in entries:
+      if not e.relType.endsWith("/table"): continue
+      let at = e.target.rfind("table")
+      if at < 0: continue
+      var digits = ""
+      var i = at + 5
+      while i < e.target.len and e.target[i] in {'0' .. '9'}:
+        digits.add e.target[i]
+        inc i
+      if digits != "":
+        try: maxN = max(maxN, parseInt(digits))
+        except ValueError: discard
+  maxN + 1
+
+proc checkTableName(name: string) =
+  ## Excelize `checkDefinedName` table-name rules (subset): letter,
+  ## underscore, or backslash start; alnum/underscore/dot after; no
+  ## spaces; not a cell reference; at most 255 chars.
+  if name == "" or name.len > 255:
+    raise newException(XlsxError, "table name is blank or too long")
+  if name[0] notin {'A' .. 'Z', 'a' .. 'z', '_', '\\'}:
+    raise newException(XlsxError, "bad table name: " & name)
+  for ch in name[1 .. ^1]:
+    if ch notin {'A' .. 'Z', 'a' .. 'z', '0' .. '9', '_', '.'}:
+      raise newException(XlsxError, "bad table name: " & name)
+  var isCellRef = true
+  try:
+    discard splitCellRef(name)
+  except XlsxError:
+    isCellRef = false
+  if isCellRef:
+    raise newException(XlsxError,
+      "table name must not be a cell reference: " & name)
+
+proc addTable*(doc: var XlsxDoc, sheet: string, table: XlsxTable): int =
+  ## Author a table (ListObject) over a range, returning its part
+  ## number. Columns derive from string header cells when not given.
+  ## Bad ranges/names, duplicate names, overlapping tables, and
+  ## missing/non-string headers fail loudly. Carried tables (raw
+  ## parts from open-edit) are not name/overlap-checked.
+  let idx = doc.sheetIndex(sheet)
+  if doc.sheets[idx].isChartSheet:
+    raise newException(XlsxError, "cannot add a table to a chartsheet")
+  let (fc, fr, lc, lr) = parseMergeBounds(table.`ref`, "addTable")
+  let headerRows = tableHeaderRows(table)
+  if headerRows < 0:
+    raise newException(XlsxError, "table headerRowCount is negative")
+  if lr - fr + 1 < headerRows + 1:
+    raise newException(XlsxError,
+      "table needs at least a header row and one data row: " & table.`ref`)
+  if table.totalsRowCount < 0:
+    raise newException(XlsxError, "table totalsRowCount is negative")
+  for s in doc.sheets:
+    for other in s.tables:
+      let (ofc, ofr, olc, olr) = parseMergeBounds(other.`ref`, "addTable")
+      if fc <= olc and lc >= ofc and fr <= olr and lr >= ofr:
+        raise newException(XlsxError,
+          "table range overlaps existing table: " & other.name)
+  let partNum = doc.nextTableNum()
+  var stored = table
+  stored.partNum = partNum
+  stored.tableId = partNum
+  if stored.name == "":
+    stored.name = "Table" & $partNum
+  checkTableName(stored.name)
+  for s in doc.sheets:
+    for other in s.tables:
+      if other.name.cmpIgnoreCase(stored.name) == 0:
+        raise newException(XlsxError,
+          "duplicate table name: " & stored.name)
+  if stored.columns.len == 0:
+    if headerRows == 0:
+      for col in fc .. lc:
+        stored.columns.add XlsxTableColumn(name: "Column" & $(col - fc + 1))
+    else:
+      for col in fc .. lc:
+        let key = cellKey(col, fr)
+        if not doc.sheets[idx].cells.hasKey(key) or
+            doc.sheets[idx].cells[key].kind != wckString or
+            doc.sheets[idx].cells[key].strVal == "":
+          raise newException(XlsxError,
+            "table header cell must be a non-empty string: " &
+            joinCellName(col, fr))
+        stored.columns.add XlsxTableColumn(
+          name: doc.sheets[idx].cells[key].strVal)
+  else:
+    if stored.columns.len != lc - fc + 1:
+      raise newException(XlsxError,
+        "table column count does not match range width")
+  for i, c in stored.columns:
+    if c.name == "":
+      raise newException(XlsxError, "table column name is empty")
+    for j in 0 ..< i:
+      if stored.columns[j].name.cmpIgnoreCase(c.name) == 0:
+        raise newException(XlsxError,
+          "duplicate table column name: " & c.name)
+  doc.sheets[idx].tables.add stored
+  partNum
 
 # ------------------------------------------------------- W3: styles
 
@@ -1772,6 +1921,64 @@ proc sheetHyperlinkIds(doc: XlsxDoc, s: XlsxWSheet): seq[string] =
     inc counter
     result.add id
 
+proc tableRelIds(doc: XlsxDoc, s: XlsxWSheet): seq[string] =
+  ## `rIdT<n>` ids for authored tables in sheet order, skipping ids
+  ## reserved by surviving carried sheet rels. Shared by the sheet
+  ## XML `tableParts` block and the sheet rels part so ids agree.
+  var used = initTable[string, bool]()
+  for entry in sheetKeptRels(doc, s):
+    used[entry.id] = true
+  var counter = 1
+  for t in s.tables:
+    discard t
+    var id = "rIdT" & $counter
+    while used.hasKey(id):
+      inc counter
+      id = "rIdT" & $counter
+    used[id] = true
+    inc counter
+    result.add id
+
+proc writeTableXml(e: var XlsxEmit, t: XlsxTable) =
+  ## One `xl/tables/table<N>.xml` part (excelize `addTable` shape):
+  ## autoFilter (unless suppressed/headerless), tableColumns from
+  ## authored names, tableStyleInfo.
+  let (fc, fr, lc, lr) = parseMergeBounds(t.`ref`, "table")
+  let headerRows = tableHeaderRows(t)
+  let canonRef = joinCellName(fc, fr) & ":" & joinCellName(lc, lr)
+  var attrs = xlsxAttr("id", $(if t.tableId != 0: t.tableId else: t.partNum)) &
+    xlsxAttr("name", t.name) & xlsxAttr("displayName", t.name) &
+    xlsxAttr("ref", canonRef)
+  if t.totalsRowCount != 0:
+    attrs.add xlsxAttr("totalsRowCount", $t.totalsRowCount)
+    attrs.add xlsxAttr("totalsRowShown", "1")
+  if t.hasHeaderRowCount or (t.hasShowHeaderRow and not t.showHeaderRow):
+    attrs.add xlsxAttr("headerRowCount", $headerRows)
+  e.decl()
+  e.openTag("table",
+    xlsxAttr("xmlns",
+      "http://schemas.openxmlformats.org/spreadsheetml/2006/main") & attrs)
+  if not t.noAutoFilter and headerRows > 0:
+    let afRef = if t.autoFilterRef != "": t.autoFilterRef
+      else: joinCellName(fc, fr) & ":" &
+        joinCellName(lc, lr - t.totalsRowCount)
+    e.emptyTag("autoFilter", xlsxAttr("ref", afRef))
+  e.openTag("tableColumns", xlsxAttr("count", $t.columns.len))
+  for i, c in t.columns:
+    e.emptyTag("tableColumn",
+      xlsxAttr("id", $(i + 1)) & xlsxAttr("name", c.name))
+  e.closeTag("tableColumns")
+  var sattrs = ""
+  if t.styleName != "": sattrs.add xlsxAttr("name", t.styleName)
+  if t.showFirstColumn: sattrs.add xlsxAttr("showFirstColumn", "1")
+  if t.showLastColumn: sattrs.add xlsxAttr("showLastColumn", "1")
+  if t.hasShowRowStripes:
+    sattrs.add xlsxAttr("showRowStripes",
+      if t.showRowStripes: "1" else: "0")
+  if t.showColumnStripes: sattrs.add xlsxAttr("showColumnStripes", "1")
+  e.emptyTag("tableStyleInfo", sattrs)
+  e.closeTag("table")
+
 proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   let s = doc.sheets[si]
   e.decl()
@@ -2145,15 +2352,17 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   e.writePreserved(s, "controls")
   e.writePreserved(s, "webPublishItems")
   e.writePreserved(s, "AlternateContent")
-  if s.hasTableParts:
+  let genTableIds = tableRelIds(doc, s)
+  if s.hasTableParts or s.tables.len > 0:
+    let allRids = s.tableParts & genTableIds
     var tattrs = ""
-    if s.tableParts.len > 0:
-      tattrs.add xlsxAttr("count", $s.tableParts.len)
-    if s.tableParts.len == 0:
+    if allRids.len > 0:
+      tattrs.add xlsxAttr("count", $allRids.len)
+    if allRids.len == 0:
       e.emptyTag("tableParts", tattrs)
     else:
       e.openTag("tableParts", tattrs)
-      for rid in s.tableParts:
+      for rid in allRids:
         e.emptyTag("tablePart", xlsxAttr("r:id", rid))
       e.closeTag("tableParts")
   e.writePreserved(s, "extLst")
@@ -2168,7 +2377,7 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
   for h in s.hyperlinks:
     if h.target != "": ext.add h
   let kept = sheetKeptRels(doc, s)
-  if ext.len == 0 and kept.len == 0: return false
+  if ext.len == 0 and kept.len == 0 and s.tables.len == 0: return false
   e.decl()
   e.openTag("Relationships",
     xlsxAttr("xmlns",
@@ -2182,6 +2391,12 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
       xlsxAttr("Type", relNs & "/hyperlink") &
       xlsxAttr("Target", h.target) &
       xlsxAttr("TargetMode", "External"))
+  let tIds = tableRelIds(doc, s)
+  for i, t in s.tables:
+    e.emptyTag("Relationship",
+      xlsxAttr("Id", tIds[i]) &
+      xlsxAttr("Type", relNs & "/table") &
+      xlsxAttr("Target", "../tables/table" & $t.partNum & ".xml"))
   for entry in kept:
     var attrs = xlsxAttr("Id", entry.id) &
       xlsxAttr("Type", entry.relType) &
@@ -2946,6 +3161,12 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
         xlsxAttr("PartName", "/xl/worksheets/sheet" & $s.sheetId & ".xml") &
         xlsxAttr("ContentType",
           "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"))
+  for s in doc.sheets:
+    for t in s.tables:
+      e.emptyTag("Override",
+        xlsxAttr("PartName", "/xl/tables/table" & $t.partNum & ".xml") &
+        xlsxAttr("ContentType",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"))
   e.emptyTag("Override",
     xlsxAttr("PartName", "/xl/styles.xml") &
     xlsxAttr("ContentType",
@@ -2979,6 +3200,8 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
       modeledParts[chartFullPath(s)] = true
     else:
       modeledParts["xl/worksheets/sheet" & $s.sheetId & ".xml"] = true
+    for t in s.tables:
+      modeledParts["xl/tables/table" & $t.partNum & ".xml"] = true
   modeledParts["xl/styles.xml"] = true
   modeledParts["xl/theme/theme1.xml"] = true
   if doc.sst.len > 0:
@@ -3207,6 +3430,11 @@ proc buildParts(doc: var XlsxDoc, e: var XlsxEmit):
       result.add (sheetRelsPath(
         "xl/worksheets/sheet" & $doc.sheets[si].sheetId & ".xml"),
         e.toBytes())
+      e.clear()
+  for s in doc.sheets:
+    for t in s.tables:
+      e.writeTableXml(t)
+      result.add ("xl/tables/table" & $t.partNum & ".xml", e.toBytes())
       e.clear()
   # Carried rels parts for owners the writer does not regenerate
   # (drawings, pivot tables, comments, ...): verbatim from the

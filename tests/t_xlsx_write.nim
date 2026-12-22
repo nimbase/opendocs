@@ -1457,6 +1457,91 @@ suite "xlsx writer W4b array formulas":
     check g.getCellFormula("Sheet1", "B2") == "SUM(A1:A2*B1:B2)"
     check g.getCellFormula("Sheet1", "E1") == "TEXT(A1)"
 
+suite "xlsx writer W4c tables":
+  test "addTable derives columns and emits part, rel, override":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "Region")
+    doc.setCellStr("Sheet1", "B1", "Qty")
+    doc.setCellStr("Sheet1", "C1", "Price")
+    doc.setCellStr("Sheet1", "A2", "East")
+    doc.setCellNum("Sheet1", "B2", 3.0)
+    doc.setCellNum("Sheet1", "C2", 2.5)
+    doc.setCellStr("Sheet1", "A3", "West")
+    doc.setCellNum("Sheet1", "B3", 5.0)
+    doc.setCellNum("Sheet1", "C3", 4.0)
+    let num = doc.addTable("Sheet1", XlsxTable(name: "Sales",
+      `ref`: "A1:C3", styleName: "TableStyleMedium2",
+      hasShowRowStripes: true, showRowStripes: true))
+    check num == 1
+    check doc.sheets[0].tables[0].columns.len == 3
+    check doc.sheets[0].tables[0].columns[1].name == "Qty"
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let tableXml = bytesToStr(arch.readEntry("xl/tables/table1.xml"))
+    check "name=\"Sales\"" in tableXml
+    check "ref=\"A1:C3\"" in tableXml
+    check "name=\"Region\"" in tableXml
+    check "TableStyleMedium2" in tableXml
+    check "showRowStripes=\"1\"" in tableXml
+    let sheetXml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "<tableParts" in sheetXml
+    check "r:id=\"rIdT1\"" in sheetXml
+    let rels = bytesToStr(arch.readEntry("xl/worksheets/_rels/sheet1.xml.rels"))
+    check "Id=\"rIdT1\"" in rels
+    check "../tables/table1.xml" in rels
+    check "/table\"" in rels or "/table<" in rels or "relationships/table" in rels
+    let cts = bytesToStr(arch.readEntry("[Content_Types].xml"))
+    check "/xl/tables/table1.xml" in cts
+    check "spreadsheetml.table+xml" in cts
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getCellValue("Sheet1", "A2") == "East"
+    check f.getCellValue("Sheet1", "C3") == "4"
+
+  test "addTable validation and numbering past carried parts":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "H1")
+    doc.setCellStr("Sheet1", "B1", "H2")
+    doc.setCellNum("Sheet1", "A2", 1.0)
+    doc.setCellNum("Sheet1", "B2", 2.0)
+    doc.setCellNum("Sheet1", "A5", 9.0) # B5 header missing below
+    discard doc.addTable("Sheet1", XlsxTable(name: "Tab1", `ref`: "A1:B2"))
+    expect XlsxError: # duplicate name
+      discard doc.addTable("Sheet1", XlsxTable(name: "Tab1", `ref`: "A5:B6"))
+    expect XlsxError: # overlap
+      discard doc.addTable("Sheet1", XlsxTable(name: "Tab2", `ref`: "B1:C3"))
+    expect XlsxError: # bad name
+      discard doc.addTable("Sheet1", XlsxTable(name: "1Bad", `ref`: "A5:B6"))
+    expect XlsxError: # single row
+      discard doc.addTable("Sheet1", XlsxTable(name: "Tab3", `ref`: "A5:B5"))
+    expect XlsxError: # missing header cell B5 for derived columns
+      discard doc.addTable("Sheet1", XlsxTable(name: "Tab4", `ref`: "A5:B6"))
+    # Numbering skips a carried raw table part.
+    var doc2 = newXlsxDoc()
+    doc2.rawParts["xl/tables/table1.xml"] = strToBytes("<carried/>")
+    doc2.setCellStr("Sheet1", "A1", "H")
+    doc2.setCellNum("Sheet1", "A2", 1.0)
+    let n2 = doc2.addTable("Sheet1", XlsxTable(`ref`: "A1:A2"))
+    check n2 == 2
+    check doc2.sheets[0].tables[0].name == "Table2" # auto-assigned
+    let arch = openZipBytes(doc2.saveXlsxBytes())
+    check arch.findEntry("xl/tables/table2.xml") >= 0
+    check arch.readEntry("xl/tables/table1.xml") == strToBytes("<carried/>")
+
+  test "explicit columns and totalsRowCount emit":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "x")
+    doc.setCellNum("Sheet1", "A2", 1.0)
+    doc.setCellNum("Sheet1", "A3", 2.0)
+    discard doc.addTable("Sheet1", XlsxTable(name: "Nums", `ref`: "A1:A3",
+      totalsRowCount: 1,
+      columns: @[XlsxTableColumn(name: "Value")]))
+    let arch = openZipBytes(doc.saveXlsxBytes())
+    let xml = bytesToStr(arch.readEntry("xl/tables/table1.xml"))
+    check "totalsRowCount=\"1\"" in xml
+    check "name=\"Value\"" in xml
+    check "ref=\"A1:A2\"" in xml # autoFilter excludes totals row
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

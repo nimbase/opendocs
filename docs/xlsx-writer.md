@@ -311,9 +311,29 @@ instead of dropping:
   `setCellArrayFormulaStr(..., cached: string)` write the anchor
   cell only; member cells are ordinary setters.
 
-See `tests/t_xlsx_write.nim` (69/69: W1 cells, W2 extras, W3 styles,
+## W4c tables
+
+- `addTable(doc, sheet, XlsxTable): int` authors a ListObject:
+  generates `xl/tables/table<N>.xml` (autoFilter, tableColumns,
+  tableStyleInfo), the sheet rel (`rIdT<n>`, skipping carried ids),
+  the `tableParts` entry, and the content-type override. Returns the
+  assigned part number.
+- Columns derive from string header cells when not given (missing,
+  blank, non-string, or duplicate headers fail loudly). Names
+  auto-assign `Table<N>`; explicit names follow defined-name rules
+  (no spaces, not a cell reference) and must be workbook-unique.
+  Overlapping ranges and single-row tables fail loudly. Carried
+  tables from open-edit are preserved (P2c/P2d) but not
+  name/overlap-checked against new ones.
+- Options mirror excelize `Table`: `styleName` (empty omits the name
+  attr, host default style), row/column stripe and first/last column
+  flags, `headerRowCount`/`showHeaderRow`, `totalsRowCount` (autoFilter
+  ref excludes totals rows), `noAutoFilter`, explicit
+  `autoFilterRef` and `columns`.
+
+See `tests/t_xlsx_write.nim` (72/72: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
 P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets,
-W4b array formulas).
+W4b array formulas, W4c tables).
