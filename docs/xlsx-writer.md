@@ -350,9 +350,25 @@ instead of dropping:
   max, drawing rels merged). A carried drawing reference whose part
   is missing fails loudly at add/save.
 
-See `tests/t_xlsx_write.nim` (75/75: W1 cells, W2 extras, W3 styles,
+## W4e comments
+
+- `addComment(doc, sheet, cell, XlsxComment{author, text, widthPt,
+  heightPt})` authors legacy comments: generated
+  `xl/comments/comment<N>.xml` authors/commentList, VML note shapes
+  in `xl/drawings/vmlDrawing<N>.vml` (anchor from cell and size,
+  108x59.25pt defaults), sheet rels (`rIdC`/`rIdV` skipping carried
+  ids), `<legacyDrawing>` wiring, and content-type overrides.
+  `removeComment` drops authored comments by cell.
+- Sheets with carried comments/VML merge: new authors/comments append
+  to the carried parts (authors deduped by name, shape ids continue
+  past the carried max). Missing carried parts fail loudly.
+- Reader: `getComments(f, sheet)` resolves legacy comments (author,
+  ref, text) via the sheet `/comments` rel. Threaded comments are
+  not read or authored.
+
+See `tests/t_xlsx_write.nim` (77/77: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
 P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets,
-W4b array formulas, W4c tables, W4d pictures).
+W4b array formulas, W4c tables, W4d pictures, W4e comments).

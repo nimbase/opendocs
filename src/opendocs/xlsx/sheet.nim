@@ -872,6 +872,44 @@ proc getDataValidations*(f: XlsxFile,
   ## Data validation rules in file order.
   getSheet(f, sheet).dataValidations
 
+proc deepText(n: XmlNode): string =
+  ## All descendant text concatenated (comment `<text>` may nest runs).
+  if n == nil: return ""
+  if n.kind == xnText: return n.text
+  if n.kind == xnElement:
+    for c in n.children:
+      result.add deepText(c)
+
+proc getComments*(f: XlsxFile, sheet: string): seq[XlsxCommentInfo] =
+  ## Legacy comments for a sheet via its `/comments` relationship.
+  ## Empty when the sheet carries no comments part. Threaded comments
+  ## (`xl/threadedComments`) are not read by this getter.
+  let s = getSheet(f, sheet)
+  let relsNode = readXmlPart(f, sheetRelsPath(s.part))
+  if relsNode == nil: return
+  var target = ""
+  for r in readRels(relsNode):
+    if r.relType.endsWith("/comments"):
+      target = joinPkgPath(s.part, r.target)
+      break
+  if target == "": return
+  let root = readXmlPart(f, target)
+  if root == nil: return
+  var authors: seq[string] = @[]
+  let authorsNode = firstChildL(root, "authors")
+  if authorsNode != nil:
+    for a in childElemsL(authorsNode, "author"):
+      authors.add childText(a)
+  let listNode = firstChildL(root, "commentList")
+  if listNode == nil: return
+  for cn in childElemsL(listNode, "comment"):
+    let aid = intAttr(cn, "authorId", -1)
+    var info = XlsxCommentInfo(`ref`: optAttr(cn, "ref"), authorId: aid,
+      text: deepText(firstChildL(cn, "text")))
+    if aid >= 0 and aid < authors.len:
+      info.author = authors[aid]
+    result.add info
+
 proc resolveRaw*(f: XlsxFile, c: Cell): string =
   ## Phase A value resolution (excelize `getValueFrom`, raw branch):
   ## shared strings via the SST, inline strings verbatim, everything

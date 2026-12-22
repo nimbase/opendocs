@@ -1662,6 +1662,116 @@ suite "xlsx writer W4d pictures":
     defer: f.closeXlsx()
     check f.getCellValue("Sheet1", "A1") == "data"
 
+suite "xlsx writer W4e comments":
+  test "addComment emits comments part, VML, rels, overrides":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "B2", "value")
+    check doc.addComment("Sheet1", "B2", XlsxComment(author: "Alice",
+      text: "Looks good")) == 0
+    check doc.addComment("Sheet1", "C3", XlsxComment(author: "Bob",
+      text: "Check totals", widthPt: 144.0, heightPt: 75.0)) == 1
+    expect XlsxError:
+      discard doc.addComment("Sheet1", "B2", XlsxComment(author: "X",
+        text: ""))
+    expect XlsxError:
+      discard doc.addComment("Sheet1", "bogus", XlsxComment(author: "X",
+        text: "hi"))
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let commentsXml = bytesToStr(arch.readEntry("xl/comments/comment1.xml"))
+    check "<author>Alice</author>" in commentsXml
+    check "<author>Bob</author>" in commentsXml
+    check "ref=\"B2\"" in commentsXml
+    check "authorId=\"1\"" in commentsXml
+    check "Check totals" in commentsXml
+    let vml = bytesToStr(arch.readEntry("xl/drawings/vmlDrawing1.vml"))
+    check "_x0000_t202" in vml
+    check "ObjectType=\"Note\"" in vml
+    check "<x:Row>1</x:Row>" in vml
+    check "<x:Column>1</x:Column>" in vml
+    check "Alice" in vml
+    check "visibility:hidden" in vml
+    let srels = bytesToStr(
+      arch.readEntry("xl/worksheets/_rels/sheet1.xml.rels"))
+    check "/comments" in srels
+    check "../comments/comment1.xml" in srels
+    check "/vmlDrawing" in srels
+    check "../drawings/vmlDrawing1.vml" in srels
+    let sheetXml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "<legacyDrawing r:id=\"rIdV1\"/>" in sheetXml
+    let cts = bytesToStr(arch.readEntry("[Content_Types].xml"))
+    check "/xl/comments/comment1.xml" in cts
+    check "comments+xml" in cts
+    check "/xl/drawings/vmlDrawing1.vml" in cts
+    check "vmlDrawing" in cts
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let cmts = f.getComments("Sheet1")
+    check cmts.len == 2
+    check cmts[0].`ref` == "B2"
+    check cmts[0].author == "Alice"
+    check cmts[0].text == "Looks good"
+    check cmts[1].author == "Bob"
+    check cmts[1].text == "Check totals"
+    # removeComment drops authored entries only.
+    check doc.removeComment("Sheet1", "C3") == 1
+    expect XlsxError:
+      discard doc.removeComment("Sheet1", "C3")
+    let g = openXlsxBytes(doc.saveXlsxBytes())
+    defer: g.closeXlsx()
+    check g.getComments("Sheet1").len == 1
+
+  test "comments merge into carried comments and VML parts":
+    var w = newZipWriter()
+    w.addFile("_rels/.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""")
+    w.addFile("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>""")
+    w.addFile("xl/_rels/workbook.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>""")
+    w.addFile("xl/worksheets/sheet1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="2"><c r="B2" t="inlineStr"><is><t>v</t></is></c></row></sheetData><legacyDrawing r:id="rIdV1"/></worksheet>""")
+    w.addFile("xl/worksheets/_rels/sheet1.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdV1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing" Target="../drawings/vmlDrawing1.vml"/><Relationship Id="rIdC1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments/comment1.xml"/></Relationships>""")
+    w.addFile("xl/styles.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>""")
+    w.addFile("xl/comments/comment1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>Carol</author></authors><commentList><comment ref="B2" authorId="0"><text><t>existing note</t></text></comment></commentList></comments>""")
+    w.addFile("xl/drawings/vmlDrawing1.vml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout><v:shapetype id="_x0000_t202"><v:stroke joinstyle="miter"/></v:shapetype><v:shape id="_x0000_s1026" type="#_x0000_t202" style="position:absolute;visibility:hidden"><v:textbox><div>Carol: existing note</div></v:textbox><v:clientData ObjectType="Note"><x:Row>1</x:Row><x:Column>1</x:Column></v:clientData></v:shape></xml>""")
+    var doc = openXlsxForEditBytes(w.toBytes())
+    let f0 = openXlsxBytes(w.toBytes())
+    defer: f0.closeXlsx()
+    check f0.getComments("Sheet1").len == 1
+    check f0.getComments("Sheet1")[0].author == "Carol"
+    discard doc.addComment("Sheet1", "C3", XlsxComment(author: "Dave",
+      text: "new note"))
+    discard doc.addComment("Sheet1", "D4", XlsxComment(author: "Carol",
+      text: "second note"))
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let commentsXml = bytesToStr(arch.readEntry("xl/comments/comment1.xml"))
+    check "<author>Carol</author>" in commentsXml
+    check "<author>Dave</author>" in commentsXml
+    check "existing note" in commentsXml
+    check "new note" in commentsXml
+    check "second note" in commentsXml
+    let vml = bytesToStr(arch.readEntry("xl/drawings/vmlDrawing1.vml"))
+    check "Carol: existing note" in vml
+    check "Dave" in vml
+    check "_x0000_s1027" in vml # ids continue past carried max
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let cmts = f.getComments("Sheet1")
+    check cmts.len == 3
+    check cmts[0].author == "Carol"
+    check cmts[0].text == "existing note"
+    check cmts[1].author == "Dave"
+    check cmts[2].author == "Carol" # deduped to carried authorId 0
+    check cmts[2].authorId == 0
+    let sheetXml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "<legacyDrawing r:id=\"rIdV1\"/>" in sheetXml
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

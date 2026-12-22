@@ -776,6 +776,13 @@ type
     pid*: int
     hasPid*: bool
 
+  XlsxCommentInfo* = object
+    ## One reader-side comment (legacy `comments.xml` entry).
+    `ref`*: string ## anchor cell ref as written
+    author*: string ## resolved author name, "" when unknown
+    authorId*: int ## index into the part authors table, -1 = absent
+    text*: string ## concatenated text content
+
   XlsxSheet* = object
     name*: string
     sheetId*: int

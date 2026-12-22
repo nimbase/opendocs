@@ -32,7 +32,8 @@
 ## rename/reorder). W4a adds chartsheet carry-through on open-edit.
 ## W4b adds array/dataTable formula preservation and authoring.
 ## W4c adds table (ListObject) authoring. W4d adds picture authoring
-## with carried-drawing merge.
+## with carried-drawing merge. W4e adds legacy comment authoring
+## with carried comments/VML merge.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -155,6 +156,16 @@ type
     ext*: string ## normalized, no dot
     bytes*: seq[byte]
 
+  XlsxComment* = object
+    ## Legacy comment authoring input (excelize `Comment` parity).
+    ## `widthPt`/`heightPt` 0 default to 108/59.25 (Excelize VML
+    ## defaults). `cell` canonicalizes in `addComment`.
+    author*: string
+    text*: string
+    cell*: string
+    widthPt*: float
+    heightPt*: float
+
   XlsxTableColumn* = object
     ## One table column name (authoring input; ids assign in order).
     name*: string
@@ -238,6 +249,7 @@ type
     hasTableParts*: bool
     tables*: seq[XlsxTable] ## authored tables (generated parts)
     pictures*: seq[XlsxPicture] ## authored pictures (generated drawing)
+    comments*: seq[XlsxComment] ## authored legacy comments
     preserved*: seq[XlsxPreservedElement] ## inner-XML carry slots
 
   XlsxWriteOpts* = object
@@ -1328,6 +1340,118 @@ proc addPictureFromFile*(doc: var XlsxDoc, sheet, cell, path: string,
     if dot >= 0: useExt = path[dot + 1 .. ^1]
   doc.addPicture(sheet, XlsxPicture(bytes: data, ext: useExt, cell: cell))
 
+proc carriedSheetPartPath(doc: XlsxDoc, s: XlsxWSheet,
+    rid: string): tuple[found: bool, path: string] =
+  ## Resolve a sheet rel id to its carried part (found = in rawParts).
+  if rid == "": return (false, "")
+  let owner = "xl/worksheets/sheet" & $s.sheetId & ".xml"
+  for e in doc.packageRels.getOrDefault(owner):
+    if e.id == rid:
+      let path = joinPkgPath(owner, e.target)
+      return (doc.rawParts.hasKey(path), path)
+  (false, "")
+
+proc carriedCommentsPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
+    hasRel: bool, found: bool, path: string] =
+  ## Carried `/comments` rel resolution: hasRel = rel exists,
+  ## found = part also rides in rawParts (mergeable).
+  let owner = "xl/worksheets/sheet" & $s.sheetId & ".xml"
+  for e in doc.packageRels.getOrDefault(owner):
+    if e.relType.endsWith("/comments"):
+      let path = joinPkgPath(owner, e.target)
+      return (true, doc.rawParts.hasKey(path), path)
+  (false, false, "")
+
+proc commentsNums(doc: XlsxDoc): Table[string, int] =
+  ## Fresh comments part numbers per sheet name, skipping carried.
+  var used = initTable[int, bool]()
+  for name in doc.rawParts.keys:
+    if name.startsWith("xl/comments/comment"):
+      let n = partNumAfter(name, "comment")
+      if n > 0: used[n] = true
+  for owner, entries in doc.packageRels:
+    discard owner
+    for e in entries:
+      if e.relType.endsWith("/comments"):
+        let n = partNumAfter(e.target, "comment")
+        if n > 0: used[n] = true
+  var counter = 1
+  for s in doc.sheets:
+    if s.comments.len == 0 or s.isChartSheet: continue
+    let (_, found, _) = carriedCommentsPart(doc, s)
+    if found: continue
+    while used.hasKey(counter): inc counter
+    result[s.name] = counter
+    used[counter] = true
+    inc counter
+
+proc vmlNums(doc: XlsxDoc): Table[string, int] =
+  ## Fresh VML drawing part numbers per sheet name, skipping carried.
+  var used = initTable[int, bool]()
+  for name in doc.rawParts.keys:
+    if name.startsWith("xl/drawings/vmlDrawing"):
+      let n = partNumAfter(name, "vmlDrawing")
+      if n > 0: used[n] = true
+  for owner, entries in doc.packageRels:
+    discard owner
+    for e in entries:
+      if e.relType.endsWith("/vmlDrawing"):
+        let n = partNumAfter(e.target, "vmlDrawing")
+        if n > 0: used[n] = true
+  var counter = 1
+  for s in doc.sheets:
+    if s.comments.len == 0 or s.isChartSheet: continue
+    let (found, _) = carriedSheetPartPath(doc, s, s.legacyDrawingRid)
+    if found: continue
+    while used.hasKey(counter): inc counter
+    result[s.name] = counter
+    used[counter] = true
+    inc counter
+
+proc addComment*(doc: var XlsxDoc, sheet: string, cell: string,
+    comment: XlsxComment): int =
+  ## Author a legacy comment at a cell (excelize `AddComment`
+  ## parity). Returns the authored comment index on the sheet.
+  ## Empty text, bad cells, chartsheets, and sheets whose carried
+  ## comments/VML parts cannot be merged fail loudly.
+  let idx = doc.sheetIndex(sheet)
+  if doc.sheets[idx].isChartSheet:
+    raise newException(XlsxError, "cannot add a comment to a chartsheet")
+  if comment.text == "":
+    raise newException(XlsxError, "comment text is empty")
+  let (col, row) = splitCellRef(cell)
+  let (_, cfound, _) = carriedCommentsPart(doc, doc.sheets[idx])
+  let (hasCRel, _, _) = carriedCommentsPart(doc, doc.sheets[idx])
+  if hasCRel and not cfound:
+    raise newException(XlsxError,
+      "cannot add comment: carried comments part not found")
+  if doc.sheets[idx].legacyDrawingRid != "":
+    let (vfound, _) = carriedSheetPartPath(doc, doc.sheets[idx],
+      doc.sheets[idx].legacyDrawingRid)
+    if not vfound:
+      raise newException(XlsxError,
+        "cannot add comment: carried VML drawing part not found")
+  var stored = comment
+  stored.cell = joinCellName(col, row)
+  if stored.widthPt <= 0: stored.widthPt = 108.0
+  if stored.heightPt <= 0: stored.heightPt = 59.25
+  doc.sheets[idx].comments.add stored
+  result = doc.sheets[idx].comments.len - 1
+
+proc removeComment*(doc: var XlsxDoc, sheet, cell: string): int =
+  ## Remove authored comments at one exact cell (canonical ref).
+  ## Carried comments are not editable here; zero matches fail loudly.
+  let idx = doc.sheetIndex(sheet)
+  let (col, row) = splitCellRef(cell)
+  let canon = joinCellName(col, row)
+  var kept: seq[XlsxComment] = @[]
+  for c in doc.sheets[idx].comments:
+    if c.cell != canon: kept.add c
+  result = doc.sheets[idx].comments.len - kept.len
+  if result == 0:
+    raise newException(XlsxError, "no such authored comment: " & canon)
+  doc.sheets[idx].comments = kept
+
 # ------------------------------------------------------- W3: styles
 
 func builtinNumFmtId(code: string): int =
@@ -2374,6 +2498,186 @@ proc buildDrawingPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
       relType: relNs & "/image")
   result.merged = false
 
+proc sheetUsedRelIds(doc: XlsxDoc, s: XlsxWSheet): Table[string, bool] =
+  ## Rel ids reserved by kept/hyperlink/table entries on a sheet, for
+  ## prefixed allocators (`rIdC`/`rIdV`/`rIdD` namespaces are disjoint
+  ## from each other but must dodge carried generic ids).
+  for e in sheetKeptRels(doc, s):
+    result[e.id] = true
+  for id in sheetHyperlinkIds(doc, s):
+    result[id] = true
+  for id in tableRelIds(doc, s):
+    result[id] = true
+
+proc allocPrefixedRelId(used: var Table[string, bool],
+    prefix: string): string =
+  var counter = 1
+  while true:
+    let id = prefix & $counter
+    inc counter
+    if not used.hasKey(id):
+      used[id] = true
+      return id
+
+proc sheetCommentsRelId(doc: XlsxDoc, s: XlsxWSheet): string =
+  var used = sheetUsedRelIds(doc, s)
+  allocPrefixedRelId(used, "rIdC")
+
+proc sheetLegacyRelId(doc: XlsxDoc, s: XlsxWSheet): string =
+  var used = sheetUsedRelIds(doc, s)
+  allocPrefixedRelId(used, "rIdV")
+
+proc commentShapeNode(c: XlsxComment, shapeId: int): XmlNode =
+  ## One VML note shape (excelize `addFormCtrlShape` note parity,
+  ## authored here): textbox with author/text, clientData anchor.
+  let (col, row) = splitCellRef(c.cell)
+  let col0 = col - 1
+  let row0 = row - 1
+  let widthPt = if c.widthPt > 0: c.widthPt else: 108.0
+  let heightPt = if c.heightPt > 0: c.heightPt else: 59.25
+  let rightCol = col0 + max(1, int(round(widthPt / 48.0)))
+  let bottomRow = row0 + max(1, int(round(heightPt / 15.0)))
+  let anchor = $col0 & ", 23, " & $row0 & ", 0, " & $rightCol &
+    ", 23, " & $bottomRow & ", 0"
+  let style = "position:absolute;margin-left:" & $float(col0 * 48 + 23) &
+    "pt;margin-top:" & $float(row0 * 15) & "pt;width:" & $widthPt &
+    "pt;height:" & $heightPt & ";z-index:1;visibility:hidden"
+  let fontText = (if c.author != "": c.author & ":\n" else: "") & c.text
+  xel("v:shape", @[
+    xel("v:fill", @[], xattrsOf(@[("color2", "#ffffe1")])),
+    xel("v:shadow", @[], xattrsOf(@[
+      ("color", "black"), ("obscured", "t")])),
+    xel("v:path", @[], xattrsOf(@[("o:connecttype", "none")])),
+    xel("v:textbox", @[
+      xel("div", @[
+        xel("font", @[XmlNode(kind: xnText, text: fontText)],
+          xattrsOf(@[("face", "Calibri"), ("color", "#000000")]))
+        ], xattrsOf(@[("style", "text-align:left")]))
+      ], xattrsOf(@[("style", "mso-fit-shape-to-text:t")])),
+    xel("v:clientData", @[
+      xel("x:MoveWithCells"),
+      xel("x:SizeWithCells"),
+      xelText("x:Anchor", anchor),
+      xelText("x:AutoFill", "False"),
+      xelText("x:Row", $row0),
+      xelText("x:Column", $col0),
+      xel("x:Visible")
+      ], xattrsOf(@[("ObjectType", "Note")]))
+    ], xattrsOf(@[
+      ("id", "_x0000_s" & $shapeId), ("type", "#_x0000_t202"),
+      ("style", style), ("fillcolor", "#ffffe1"),
+      ("o:insetmode", "auto")]))
+
+proc maxShapeId(n: XmlNode): int =
+  ## Largest `_x0000_s<N>` shape id in a VML tree, 0 when none.
+  if n == nil or n.kind != xnElement: return 0
+  if localName(n.tag) == "shape":
+    let raw = n.getAttr("id")
+    if raw.startsWith("_x0000_s"):
+      try: result = max(result, parseInt(raw["_x0000_s".len .. ^1]))
+      except ValueError: discard
+  for c in n.children:
+    result = max(result, maxShapeId(c))
+
+const commentsXmlDecl = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+
+proc buildCommentsPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
+    path: string, data: seq[byte]] =
+  ## Comments part for a sheet's authored comments: fresh part, or
+  ## appended into the carried part (authors deduped by name).
+  let (_, found, cpath) = carriedCommentsPart(doc, s)
+  if found:
+    let root = parsePartXml(doc.rawParts[cpath], cpath)
+    let authorsNode = firstChildL(root, "authors")
+    let listNode = firstChildL(root, "commentList")
+    if authorsNode == nil or listNode == nil:
+      raise newException(XlsxError,
+        "carried comments part is malformed: " & cpath)
+    var authors: seq[string] = @[]
+    for a in childElemsL(authorsNode, "author"):
+      authors.add childText(a)
+    for c in s.comments:
+      var aid = -1
+      for i, existing in authors:
+        if existing == c.author:
+          aid = i
+          break
+      if aid < 0:
+        aid = authors.len
+        authors.add c.author
+        authorsNode.children.add xelText("author", c.author)
+      listNode.children.add xel("comment", @[
+        xel("text", @[xelText("t", c.text)])
+        ], xattrsOf(@[("ref", c.cell), ("authorId", $aid)]))
+    return (cpath, drawingBytesOf(commentsXmlDecl & toXml(root)))
+  let num = commentsNums(doc).getOrDefault(s.name, 1)
+  var authors: seq[string] = @[]
+  var authorNodes: seq[XmlNode] = @[]
+  var commentNodes: seq[XmlNode] = @[]
+  for c in s.comments:
+    var aid = -1
+    for i, existing in authors:
+      if existing == c.author:
+        aid = i
+        break
+    if aid < 0:
+      aid = authors.len
+      authors.add c.author
+      authorNodes.add xelText("author", c.author)
+    commentNodes.add xel("comment", @[
+      xel("text", @[xelText("t", c.text)])
+      ], xattrsOf(@[("ref", c.cell), ("authorId", $aid)]))
+  let root = xel("comments", @[
+    xel("authors", authorNodes),
+    xel("commentList", commentNodes)
+    ], xattrsOf(@[("xmlns",
+      "http://schemas.openxmlformats.org/spreadsheetml/2006/main")]))
+  ("xl/comments/comment" & $num & ".xml",
+    drawingBytesOf(commentsXmlDecl & toXml(root)))
+
+proc buildVmlPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
+    path: string, data: seq[byte]] =
+  ## VML drawing part for a sheet's authored comments: fresh part, or
+  ## shapes appended past the carried max shape id.
+  let (found, vpath) = carriedSheetPartPath(doc, s, s.legacyDrawingRid)
+  if found:
+    let root = parsePartXml(doc.rawParts[vpath], vpath)
+    if root == nil or root.kind != xnElement:
+      raise newException(XlsxError, "bad VML part: " & vpath)
+    var base = maxShapeId(root)
+    if base < 1025: base = 1025
+    for i, c in s.comments:
+      root.children.add commentShapeNode(c, base + 1 + i)
+    return (vpath, drawingBytesOf(commentsXmlDecl & toXml(root)))
+  let num = vmlNums(doc).getOrDefault(s.name, 1)
+  var shapes: seq[XmlNode] = @[]
+  for i, c in s.comments:
+    shapes.add commentShapeNode(c, 1026 + i)
+  let shapeType = xel("v:shapetype", @[
+    xel("v:stroke", @[], xattrsOf(@[("joinstyle", "miter")])),
+    xel("v:path", @[], xattrsOf(@[
+      ("gradientshapeok", "t"), ("o:connecttype", "100"),
+      ("o:extrusionok", "f")])),
+    xel("v:handles", @[
+      xel("v:h", @[], xattrsOf(@[("position", "#0"), ("y", "1")]))])
+    ], xattrsOf(@[
+      ("id", "_x0000_t202"), ("coordsize", "21600,21600"),
+      ("o:spt", "202"), ("path", "m,l,21600r21600,l21600,xe")]))
+  let layout = xel("o:shapelayout", @[
+    xel("o:idmap", @[], xattrsOf(@[
+      ("v:ext", "edit"), ("data", $s.sheetId)]))
+    ], xattrsOf(@[("v:ext", "edit")]))
+  var children: seq[XmlNode] = @[layout, shapeType]
+  for sh in shapes:
+    children.add sh
+  let root = xel("xml", children, xattrsOf(@[
+    ("xmlns:v", "urn:schemas-microsoft-com:vml"),
+    ("xmlns:o", "urn:schemas-microsoft-com:office:office"),
+    ("xmlns:x", "urn:schemas-microsoft-com:office:excel"),
+    ("xmlns:mv", "http://macVmlSchemaUri")]))
+  ("xl/drawings/vmlDrawing" & $num & ".vml",
+    drawingBytesOf(commentsXmlDecl & toXml(root)))
+
 proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   let s = doc.sheets[si]
   e.decl()
@@ -2740,8 +3044,12 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
     else: s.drawingRid
   if drawRid != "":
     e.emptyTag("drawing", xlsxAttr("r:id", drawRid))
-  if s.legacyDrawingRid != "":
-    e.emptyTag("legacyDrawing", xlsxAttr("r:id", s.legacyDrawingRid))
+  let legacyRid = if s.comments.len > 0:
+      let (vfound, _) = carriedSheetPartPath(doc, s, s.legacyDrawingRid)
+      if vfound: s.legacyDrawingRid else: sheetLegacyRelId(doc, s)
+    else: s.legacyDrawingRid
+  if legacyRid != "":
+    e.emptyTag("legacyDrawing", xlsxAttr("r:id", legacyRid))
   if s.legacyDrawingHfRid != "":
     e.emptyTag("legacyDrawingHF", xlsxAttr("r:id", s.legacyDrawingHfRid))
   e.writePreserved(s, "drawingHF")
@@ -2777,7 +3085,7 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
     if h.target != "": ext.add h
   let kept = sheetKeptRels(doc, s)
   if ext.len == 0 and kept.len == 0 and s.tables.len == 0 and
-      s.pictures.len == 0: return false
+      s.pictures.len == 0 and s.comments.len == 0: return false
   e.decl()
   e.openTag("Relationships",
     xlsxAttr("xmlns",
@@ -2805,6 +3113,21 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
         xlsxAttr("Id", sheetDrawingRelId(doc, s)) &
         xlsxAttr("Type", relNs & "/drawing") &
         xlsxAttr("Target", "../drawings/drawing" & $dnum & ".xml"))
+  if s.comments.len > 0:
+    let (_, cfound, _) = carriedCommentsPart(doc, s)
+    if not cfound:
+      let cnum = commentsNums(doc).getOrDefault(s.name, 1)
+      e.emptyTag("Relationship",
+        xlsxAttr("Id", sheetCommentsRelId(doc, s)) &
+        xlsxAttr("Type", relNs & "/comments") &
+        xlsxAttr("Target", "../comments/comment" & $cnum & ".xml"))
+    let (vfound, _) = carriedSheetPartPath(doc, s, s.legacyDrawingRid)
+    if not vfound:
+      let vnum = vmlNums(doc).getOrDefault(s.name, 1)
+      e.emptyTag("Relationship",
+        xlsxAttr("Id", sheetLegacyRelId(doc, s)) &
+        xlsxAttr("Type", relNs & "/vmlDrawing") &
+        xlsxAttr("Target", "../drawings/vmlDrawing" & $vnum & ".vml"))
   for entry in kept:
     var attrs = xlsxAttr("Id", entry.id) &
       xlsxAttr("Type", entry.relType) &
@@ -3585,6 +3908,24 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
         "/xl/drawings/drawing" & $dNums.getOrDefault(s.name, 1) & ".xml") &
       xlsxAttr("ContentType",
         "application/vnd.openxmlformats-officedocument.drawing+xml"))
+  let cNums = commentsNums(doc)
+  let vNums = vmlNums(doc)
+  for s in doc.sheets:
+    if s.comments.len == 0 or s.isChartSheet: continue
+    let (_, cfound, _) = carriedCommentsPart(doc, s)
+    if not cfound:
+      e.emptyTag("Override",
+        xlsxAttr("PartName",
+          "/xl/comments/comment" & $cNums.getOrDefault(s.name, 1) & ".xml") &
+        xlsxAttr("ContentType",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"))
+    let (vfound, _) = carriedSheetPartPath(doc, s, s.legacyDrawingRid)
+    if not vfound:
+      e.emptyTag("Override",
+        xlsxAttr("PartName",
+          "/xl/drawings/vmlDrawing" & $vNums.getOrDefault(s.name, 1) & ".vml") &
+        xlsxAttr("ContentType",
+          "application/vnd.openxmlformats-officedocument.vmlDrawing"))
   for s in doc.sheets:
     for t in s.tables:
       e.emptyTag("Override",
@@ -3631,6 +3972,15 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
       if not dfound:
         modeledParts["xl/drawings/drawing" &
           $dNums.getOrDefault(s.name, 1) & ".xml"] = true
+    if s.comments.len > 0 and not s.isChartSheet:
+      let (_, cfound2, _) = carriedCommentsPart(doc, s)
+      if not cfound2:
+        modeledParts["xl/comments/comment" &
+          $commentsNums(doc).getOrDefault(s.name, 1) & ".xml"] = true
+      let (vfound2, _) = carriedSheetPartPath(doc, s, s.legacyDrawingRid)
+      if not vfound2:
+        modeledParts["xl/drawings/vmlDrawing" &
+          $vmlNums(doc).getOrDefault(s.name, 1) & ".vml"] = true
   modeledParts["xl/styles.xml"] = true
   modeledParts["xl/theme/theme1.xml"] = true
   if doc.sst.len > 0:
@@ -3895,6 +4245,12 @@ proc buildParts(doc: var XlsxDoc, e: var XlsxEmit):
       built.path[dslash + 1 .. ^1] & ".rels"
     result.add (drelsPath, e.toBytes())
     e.clear()
+  for s in doc.sheets:
+    if s.comments.len == 0: continue
+    let builtC = buildCommentsPart(doc, s)
+    result.add (builtC.path, builtC.data)
+    let builtV = buildVmlPart(doc, s)
+    result.add (builtV.path, builtV.data)
   # Carried rels parts for owners the writer does not regenerate
   # (drawings, pivot tables, comments, ...): verbatim from the
   # package graph, keyed by owner part path.
