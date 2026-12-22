@@ -20,7 +20,8 @@
 ## shading variants, named-style (`cellStyleXfs`/`cellStyles`) carry,
 ## and border/col/protection/formula-kind emit fidelity. W3+ P1 adds
 ## raw color specs, gradient authoring, dxfs/conditional formatting,
-## data validation, and row/column styles.
+## data validation, and row/column styles. W3+ P2a adds full
+## sheetPr/sheetViews/sheetFormatPr and workbook struct carry.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -101,6 +102,19 @@ type
     of wckError:
       errText*: string ## `t="e"` body (`#DIV/0!`, ...), verbatim
 
+  XlsxRowProps* = object
+    ## Per-row attributes beyond height/hidden/style (builder side of
+    ## reader `XlsxRow` extras). `outlineLevel` emits only when
+    ## `hasOutlineLevel` is set.
+    spans*: string
+    customHeight*: bool
+    outlineLevel*: int
+    hasOutlineLevel*: bool
+    collapsed*: bool
+    thickTop*: bool
+    thickBot*: bool
+    ph*: bool
+
   XlsxWSheet* = object
     ## Builder sheet: name plus sparse cell map. Key packs a coordinate
     ## as `(row - 1) * XlsxMaxCols + (col - 1)` (fits int64, unique,
@@ -109,6 +123,7 @@ type
     ## equal through the reader.
     name*: string
     sheetId*: int
+    state*: string ## visible/hidden/veryHidden, "" = visible (omitted)
     cells*: Table[int, XlsxWCell]
     merges*: seq[XlsxMerge]
     cols*: seq[XlsxCol]
@@ -116,9 +131,14 @@ type
     rowHidden*: Table[int, bool] ## explicit hidden rows
     rowStyleIdxs*: Table[int, int] ## row `s` attr by 1-based row
     rowCustomFormat*: Table[int, bool] ## row `customFormat` by row
+    rowProps*: Table[int, XlsxRowProps] ## extra row attrs by row
     hyperlinks*: seq[XlsxHyperlink]
     conditionalFormats*: seq[XlsxConditionalFormatting]
     dataValidations*: seq[XlsxDataValidation]
+    pr*: XlsxSheetPr ## `<sheetPr>` properties, valid when hasPr
+    hasPr*: bool
+    views*: seq[XlsxSheetView] ## `<sheetViews>` in file order
+    formatPr*: XlsxSheetFormatPr ## `<sheetFormatPr>` defaults
 
   XlsxWriteOpts* = object
     ## Spill policy for large saves (mirrors `XlsxReadOpts` caps style).
@@ -157,6 +177,12 @@ type
     sstTotal*: int ## total string-cell references (spec `count`)
     date1904*: bool
     coreProps*: XlsxDocProps
+    workbookPr*: XlsxWorkbookPr
+    fileVersion*: XlsxFileVersion
+    workbookProtection*: XlsxWorkbookProtection
+    hasWorkbookProtection*: bool
+    bookViews*: seq[XlsxBookView]
+    calcPr*: XlsxCalcPr
     appCompany*: string
     customProps*: Table[string, string]
     definedNames*: seq[XlsxDefinedName]
@@ -331,7 +357,10 @@ proc newXlsxDoc*(date1904 = false): XlsxDoc =
     rowHeights: initTable[int, float](),
     rowHidden: initTable[int, bool](),
     rowStyleIdxs: initTable[int, int](),
-    rowCustomFormat: initTable[int, bool]())
+    rowCustomFormat: initTable[int, bool](),
+    rowProps: initTable[int, XlsxRowProps](),
+    formatPr: XlsxSheetFormatPr(defaultRowHeight: 15.0,
+      hasDefaultRowHeight: true))
   result.sheetIdx["sheet1"] = 0
   # Blank-template style seeds (excelize `templateStyles` parity): one
   # Calibri-11 font, none + gray125 fills, one empty border, one default
@@ -348,6 +377,9 @@ proc newXlsxDoc*(date1904 = false): XlsxDoc =
     borderId: 0, xfId: -1)
   result.styleCellStyles.add XlsxNamedStyle(name: "Normal", xfId: 0,
     builtinId: 0, hasBuiltinId: true)
+  result.fileVersion = XlsxFileVersion(appName: "xl", lastEdited: "6",
+    lowestEdited: "6", rupBuild: "14420")
+  result.calcPr = XlsxCalcPr(calcId: 122211)
 
 proc sheetIndex(doc: XlsxDoc, sheet: string): int =
   let key = sheet.toLowerAscii()
@@ -369,7 +401,10 @@ proc addSheet*(doc: var XlsxDoc, name: string) =
     rowHeights: initTable[int, float](),
     rowHidden: initTable[int, bool](),
     rowStyleIdxs: initTable[int, int](),
-    rowCustomFormat: initTable[int, bool]())
+    rowCustomFormat: initTable[int, bool](),
+    rowProps: initTable[int, XlsxRowProps](),
+    formatPr: XlsxSheetFormatPr(defaultRowHeight: 15.0,
+      hasDefaultRowHeight: true))
   doc.sheetIdx[name.toLowerAscii()] = doc.sheets.high
 
 proc internString(doc: var XlsxDoc, value: string): int =
@@ -559,6 +594,9 @@ proc setRowHeight*(doc: var XlsxDoc, sheet: string, row: int,
       "row height must be positive: " & $height)
   let idx = doc.sheetIndex(sheet)
   doc.sheets[idx].rowHeights[row] = height
+  var props = doc.sheets[idx].rowProps.getOrDefault(row)
+  props.customHeight = true
+  doc.sheets[idx].rowProps[row] = props
 
 proc setRowHidden*(doc: var XlsxDoc, sheet: string, row: int,
     hidden = true) =
@@ -622,6 +660,70 @@ proc addDefinedName*(doc: var XlsxDoc, name, refersTo: string,
     raise newException(XlsxError, "defined name target is empty")
   doc.definedNames.add XlsxDefinedName(name: name, refersTo: target,
     scope: canonScope, hidden: hidden, comment: comment)
+
+# ------------------------------------------------------- W3+: sheet/workbook
+
+proc setSheetState*(doc: var XlsxDoc, sheet, state: string) =
+  ## Set sheet visibility (`visible`/`hidden`/`veryHidden`). Unknown
+  ## states and sheets fail loudly. At least one sheet must stay
+  ## visible for Excel to accept the workbook; that rule is the
+  ## caller's (the host may repair, we do not hide the last sheet
+  ## silently by refusing an otherwise valid request).
+  if state notin ["visible", "hidden", "veryHidden"]:
+    raise newException(XlsxError, "unknown sheet state: " & state)
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].state = state
+
+proc setActiveSheet*(doc: var XlsxDoc, sheet: string) =
+  ## Mark one sheet active (`bookViews[0].activeTab` plus the first
+  ## modeled view's `tabSelected` on every sheet). Unknown sheets
+  ## fail loudly.
+  let idx = doc.sheetIndex(sheet)
+  if doc.bookViews.len == 0:
+    doc.bookViews.add XlsxBookView()
+  doc.bookViews[0].activeTab = idx
+  doc.bookViews[0].hasActiveTab = true
+  for i in 0 ..< doc.sheets.len:
+    if doc.sheets[i].views.len > 0:
+      doc.sheets[i].views[0].tabSelected = i == idx
+
+proc freezePanes*(doc: var XlsxDoc, sheet, cellRef: string) =
+  ## Freeze panes at a cell (`freezePanes(doc, "Sheet1", "C3")`
+  ## freezes columns A-B and rows 1-2, excelize `SetSheetView` pane
+  ## parity). Replaces the first view's pane and selections; `A1`
+  ## fails loudly (nothing to freeze).
+  let (col, row) = splitCellRef(cellRef)
+  if col == 1 and row == 1:
+    raise newException(XlsxError, "freeze pane at A1 freezes nothing")
+  let idx = doc.sheetIndex(sheet)
+  var view = if doc.sheets[idx].views.len > 0: doc.sheets[idx].views[0]
+    else: XlsxSheetView()
+  var pane = XlsxPane(xSplit: float(col - 1), ySplit: float(row - 1),
+    topLeftCell: cellRef, state: "frozen")
+  var selections: seq[XlsxSelection] = @[]
+  if col > 1 and row > 1:
+    pane.activePane = "bottomRight"
+    selections.add XlsxSelection(pane: "topRight",
+      activeCell: joinCellName(col, 1), sqref: joinCellName(col, 1))
+    selections.add XlsxSelection(pane: "bottomLeft",
+      activeCell: joinCellName(1, row), sqref: joinCellName(1, row))
+    selections.add XlsxSelection(pane: "bottomRight",
+      activeCell: cellRef, sqref: cellRef)
+  elif row > 1:
+    pane.activePane = "bottomLeft"
+    selections.add XlsxSelection(pane: "bottomLeft",
+      activeCell: cellRef, sqref: cellRef)
+  else:
+    pane.activePane = "topRight"
+    selections.add XlsxSelection(pane: "topRight",
+      activeCell: cellRef, sqref: cellRef)
+  view.hasPane = true
+  view.pane = pane
+  view.selections = selections
+  if doc.sheets[idx].views.len > 0:
+    doc.sheets[idx].views[0] = view
+  else:
+    doc.sheets[idx].views.add view
 
 # ------------------------------------------------------- W3: styles
 
@@ -1081,6 +1183,66 @@ proc writeCfRule(e: var XlsxEmit, rule: XlsxCfRule) =
     discard
   e.closeTag("cfRule")
 
+proc writeSheetView(e: var XlsxEmit, v: XlsxSheetView) =
+  ## One `sheetViews/sheetView` element (reader inverse in `sheet.nim`).
+  var attrs = ""
+  if v.windowProtection: attrs.add xlsxAttr("windowProtection", "1")
+  if v.showFormulas: attrs.add xlsxAttr("showFormulas", "1")
+  if v.hasShowGridLines:
+    attrs.add xlsxAttr("showGridLines", if v.showGridLines: "1" else: "0")
+  if v.hasShowRowColHeaders:
+    attrs.add xlsxAttr("showRowColHeaders",
+      if v.showRowColHeaders: "1" else: "0")
+  if v.hasShowZeros:
+    attrs.add xlsxAttr("showZeros", if v.showZeros: "1" else: "0")
+  if v.rightToLeft: attrs.add xlsxAttr("rightToLeft", "1")
+  if v.tabSelected: attrs.add xlsxAttr("tabSelected", "1")
+  if v.hasShowRuler:
+    attrs.add xlsxAttr("showRuler", if v.showRuler: "1" else: "0")
+  if v.hasShowWhiteSpace:
+    attrs.add xlsxAttr("showWhiteSpace",
+      if v.showWhiteSpace: "1" else: "0")
+  if v.showOutlineSymbols: attrs.add xlsxAttr("showOutlineSymbols", "1")
+  if v.hasDefaultGridColor:
+    attrs.add xlsxAttr("defaultGridColor",
+      if v.defaultGridColor: "1" else: "0")
+  if v.view != "": attrs.add xlsxAttr("view", v.view)
+  if v.topLeftCell != "": attrs.add xlsxAttr("topLeftCell", v.topLeftCell)
+  if v.colorId != 0: attrs.add xlsxAttr("colorId", $v.colorId)
+  if v.zoomScale != 0.0: attrs.add xlsxAttr("zoomScale", $v.zoomScale)
+  if v.zoomScaleNormal != 0.0:
+    attrs.add xlsxAttr("zoomScaleNormal", $v.zoomScaleNormal)
+  if v.zoomScalePageLayoutView != 0.0:
+    attrs.add xlsxAttr("zoomScalePageLayoutView",
+      $v.zoomScalePageLayoutView)
+  if v.zoomScaleSheetLayoutView != 0.0:
+    attrs.add xlsxAttr("zoomScaleSheetLayoutView",
+      $v.zoomScaleSheetLayoutView)
+  attrs.add xlsxAttr("workbookViewId", $v.workbookViewId)
+  if not v.hasPane and v.selections.len == 0:
+    e.emptyTag("sheetView", attrs)
+    return
+  e.openTag("sheetView", attrs)
+  if v.hasPane:
+    var pattrs = ""
+    if v.pane.xSplit != 0.0: pattrs.add xlsxAttr("xSplit", $v.pane.xSplit)
+    if v.pane.ySplit != 0.0: pattrs.add xlsxAttr("ySplit", $v.pane.ySplit)
+    if v.pane.topLeftCell != "":
+      pattrs.add xlsxAttr("topLeftCell", v.pane.topLeftCell)
+    if v.pane.activePane != "":
+      pattrs.add xlsxAttr("activePane", v.pane.activePane)
+    if v.pane.state != "": pattrs.add xlsxAttr("state", v.pane.state)
+    e.emptyTag("pane", pattrs)
+  for sel in v.selections:
+    var sattrs = ""
+    if sel.pane != "": sattrs.add xlsxAttr("pane", sel.pane)
+    if sel.activeCell != "": sattrs.add xlsxAttr("activeCell", sel.activeCell)
+    if sel.hasActiveCellId:
+      sattrs.add xlsxAttr("activeCellId", $sel.activeCellId)
+    if sel.sqref != "": sattrs.add xlsxAttr("sqref", sel.sqref)
+    e.emptyTag("selection", sattrs)
+  e.closeTag("sheetView")
+
 proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   let s = doc.sheets[si]
   e.decl()
@@ -1089,6 +1251,54 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
       "http://schemas.openxmlformats.org/spreadsheetml/2006/main") &
     xlsxAttr("xmlns:r",
       "http://schemas.openxmlformats.org/officeDocument/2006/relationships"))
+  if s.hasPr:
+    var pattrs = ""
+    if s.pr.syncHorizontal: pattrs.add xlsxAttr("syncHorizontal", "1")
+    if s.pr.syncVertical: pattrs.add xlsxAttr("syncVertical", "1")
+    if s.pr.syncRef != "": pattrs.add xlsxAttr("syncRef", s.pr.syncRef)
+    if s.pr.transitionEvaluation:
+      pattrs.add xlsxAttr("transitionEvaluation", "1")
+    if s.pr.transitionEntry: pattrs.add xlsxAttr("transitionEntry", "1")
+    if s.pr.hasPublished:
+      pattrs.add xlsxAttr("published", if s.pr.published: "1" else: "0")
+    if s.pr.codeName != "": pattrs.add xlsxAttr("codeName", s.pr.codeName)
+    if s.pr.filterMode: pattrs.add xlsxAttr("filterMode", "1")
+    if s.pr.hasEnableFormatConditionsCalculation:
+      pattrs.add xlsxAttr("enableFormatConditionsCalculation",
+        if s.pr.enableFormatConditionsCalculation: "1" else: "0")
+    let hasChild = s.pr.hasTabColor or s.pr.hasOutlinePr or
+      s.pr.hasPageSetUpPr
+    if not hasChild:
+      e.emptyTag("sheetPr", pattrs)
+    else:
+      e.openTag("sheetPr", pattrs)
+      if s.pr.hasTabColor:
+        discard e.writeColorElem("tabColor", s.pr.tabColorSpec,
+          s.pr.tabColor)
+      if s.pr.hasOutlinePr:
+        var oattrs = ""
+        let ol = s.pr.outlinePr
+        if ol.hasApplyStyles:
+          oattrs.add xlsxAttr("applyStyles",
+            if ol.applyStyles: "1" else: "0")
+        if ol.hasSummaryBelow:
+          oattrs.add xlsxAttr("summaryBelow",
+            if ol.summaryBelow: "1" else: "0")
+        if ol.hasSummaryRight:
+          oattrs.add xlsxAttr("summaryRight",
+            if ol.summaryRight: "1" else: "0")
+        if ol.hasShowOutlineSymbols:
+          oattrs.add xlsxAttr("showOutlineSymbols",
+            if ol.showOutlineSymbols: "1" else: "0")
+        e.emptyTag("outlinePr", oattrs)
+      if s.pr.hasPageSetUpPr:
+        var sattrs2 = ""
+        if s.pr.pageSetUpPr.autoPageBreaks:
+          sattrs2.add xlsxAttr("autoPageBreaks", "1")
+        if s.pr.pageSetUpPr.fitToPage:
+          sattrs2.add xlsxAttr("fitToPage", "1")
+        e.emptyTag("pageSetUpPr", sattrs2)
+      e.closeTag("sheetPr")
   let b = sheetBounds(s)
   if b.found:
     e.emptyTag("dimension", xlsxAttr("ref",
@@ -1097,11 +1307,34 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   else:
     e.emptyTag("dimension", xlsxAttr("ref", "A1"))
   e.openTag("sheetViews")
-  e.emptyTag("sheetView",
-    xlsxAttr("tabSelected", if si == 0: "1" else: "0") &
-    xlsxAttr("workbookViewId", "0"))
+  if s.views.len > 0:
+    for v in s.views:
+      e.writeSheetView(v)
+  else:
+    let activeTab = if doc.bookViews.len > 0 and
+        doc.bookViews[0].hasActiveTab: doc.bookViews[0].activeTab
+      else: 0
+    e.emptyTag("sheetView",
+      xlsxAttr("tabSelected", if si == activeTab: "1" else: "0") &
+      xlsxAttr("workbookViewId", "0"))
   e.closeTag("sheetViews")
-  e.emptyTag("sheetFormatPr", xlsxAttr("defaultRowHeight", "15"))
+  var fattrs = ""
+  if s.formatPr.hasBaseColWidth and s.formatPr.baseColWidth != 0:
+    fattrs.add xlsxAttr("baseColWidth", $s.formatPr.baseColWidth)
+  if s.formatPr.hasDefaultColWidth:
+    fattrs.add xlsxAttr("defaultColWidth", $s.formatPr.defaultColWidth)
+  let drh = if s.formatPr.hasDefaultRowHeight:
+    s.formatPr.defaultRowHeight else: 15.0
+  fattrs.add xlsxAttr("defaultRowHeight", $drh)
+  if s.formatPr.customHeight: fattrs.add xlsxAttr("customHeight", "1")
+  if s.formatPr.zeroHeight: fattrs.add xlsxAttr("zeroHeight", "1")
+  if s.formatPr.thickTop: fattrs.add xlsxAttr("thickTop", "1")
+  if s.formatPr.thickBottom: fattrs.add xlsxAttr("thickBottom", "1")
+  if s.formatPr.outlineLevelRow != 0:
+    fattrs.add xlsxAttr("outlineLevelRow", $s.formatPr.outlineLevelRow)
+  if s.formatPr.outlineLevelCol != 0:
+    fattrs.add xlsxAttr("outlineLevelCol", $s.formatPr.outlineLevelCol)
+  e.emptyTag("sheetFormatPr", fattrs)
   if s.cols.len > 0:
     e.openTag("cols")
     for c in s.cols:
@@ -1114,6 +1347,7 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
         attrs.add xlsxAttr("outlineLevel", $c.outlineLevel)
       if c.collapsed: attrs.add xlsxAttr("collapsed", "1")
       if c.hasStyle: attrs.add xlsxAttr("style", $c.styleIdx)
+      if c.phonetic: attrs.add xlsxAttr("phonetic", "1")
       e.emptyTag("col", attrs)
     e.closeTag("cols")
   e.openTag("sheetData")
@@ -1124,6 +1358,7 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   for r in s.rowHidden.keys: rowSet[r] = true
   for r in s.rowStyleIdxs.keys: rowSet[r] = true
   for r in s.rowCustomFormat.keys: rowSet[r] = true
+  for r in s.rowProps.keys: rowSet[r] = true
   var rows: seq[int] = @[]
   for r in rowSet.keys: rows.add r
   rows.sort()
@@ -1137,6 +1372,16 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
       attrs.add xlsxAttr("s", $s.rowStyleIdxs[row])
     if s.rowCustomFormat.getOrDefault(row, false):
       attrs.add xlsxAttr("customFormat", "1")
+    if s.rowProps.hasKey(row):
+      let rp = s.rowProps[row]
+      if rp.spans != "": attrs.add xlsxAttr("spans", rp.spans)
+      if rp.customHeight: attrs.add xlsxAttr("customHeight", "1")
+      if rp.hasOutlineLevel:
+        attrs.add xlsxAttr("outlineLevel", $rp.outlineLevel)
+      if rp.collapsed: attrs.add xlsxAttr("collapsed", "1")
+      if rp.thickTop: attrs.add xlsxAttr("thickTop", "1")
+      if rp.thickBot: attrs.add xlsxAttr("thickBot", "1")
+      if rp.ph: attrs.add xlsxAttr("ph", "1")
     e.openTag("row", attrs)
     var cellKeys: seq[int] = @[]
     for k in s.cells.keys:
@@ -1582,23 +1827,133 @@ proc writeWorkbookXml(e: var XlsxEmit, doc: XlsxDoc) =
       "http://schemas.openxmlformats.org/spreadsheetml/2006/main") &
     xlsxAttr("xmlns:r",
       "http://schemas.openxmlformats.org/officeDocument/2006/relationships"))
-  e.emptyTag("fileVersion",
-    xlsxAttr("appName", "xl") & xlsxAttr("lastEdited", "6") &
-    xlsxAttr("lowestEdited", "6") & xlsxAttr("rupBuild", "14420"))
-  if doc.date1904:
-    e.emptyTag("workbookPr", xlsxAttr("date1904", "1"))
-  else:
-    e.emptyTag("workbookPr")
+  var fvattrs = ""
+  if doc.fileVersion.appName != "":
+    fvattrs.add xlsxAttr("appName", doc.fileVersion.appName)
+  if doc.fileVersion.codeName != "":
+    fvattrs.add xlsxAttr("codeName", doc.fileVersion.codeName)
+  if doc.fileVersion.lastEdited != "":
+    fvattrs.add xlsxAttr("lastEdited", doc.fileVersion.lastEdited)
+  if doc.fileVersion.lowestEdited != "":
+    fvattrs.add xlsxAttr("lowestEdited", doc.fileVersion.lowestEdited)
+  if doc.fileVersion.rupBuild != "":
+    fvattrs.add xlsxAttr("rupBuild", doc.fileVersion.rupBuild)
+  e.emptyTag("fileVersion", fvattrs)
+  var wpattrs = ""
+  if doc.date1904: wpattrs.add xlsxAttr("date1904", "1")
+  if doc.workbookPr.showObjects != "":
+    wpattrs.add xlsxAttr("showObjects", doc.workbookPr.showObjects)
+  if doc.workbookPr.hasShowBorderUnselectedTables:
+    wpattrs.add xlsxAttr("showBorderUnselectedTables",
+      if doc.workbookPr.showBorderUnselectedTables: "1" else: "0")
+  if doc.workbookPr.filterPrivacy:
+    wpattrs.add xlsxAttr("filterPrivacy", "1")
+  if doc.workbookPr.promptedSolutions:
+    wpattrs.add xlsxAttr("promptedSolutions", "1")
+  if doc.workbookPr.hasShowInkAnnotation:
+    wpattrs.add xlsxAttr("showInkAnnotation",
+      if doc.workbookPr.showInkAnnotation: "1" else: "0")
+  if doc.workbookPr.backupFile: wpattrs.add xlsxAttr("backupFile", "1")
+  if doc.workbookPr.hasSaveExternalLinkValues:
+    wpattrs.add xlsxAttr("saveExternalLinkValues",
+      if doc.workbookPr.saveExternalLinkValues: "1" else: "0")
+  if doc.workbookPr.updateLinks != "":
+    wpattrs.add xlsxAttr("updateLinks", doc.workbookPr.updateLinks)
+  if doc.workbookPr.codeName != "":
+    wpattrs.add xlsxAttr("codeName", doc.workbookPr.codeName)
+  if doc.workbookPr.hidePivotFieldList:
+    wpattrs.add xlsxAttr("hidePivotFieldList", "1")
+  if doc.workbookPr.showPivotChartFilter:
+    wpattrs.add xlsxAttr("showPivotChartFilter", "1")
+  if doc.workbookPr.allowRefreshQuery:
+    wpattrs.add xlsxAttr("allowRefreshQuery", "1")
+  if doc.workbookPr.publishItems:
+    wpattrs.add xlsxAttr("publishItems", "1")
+  if doc.workbookPr.checkCompatibility:
+    wpattrs.add xlsxAttr("checkCompatibility", "1")
+  if doc.workbookPr.hasAutoCompressPictures:
+    wpattrs.add xlsxAttr("autoCompressPictures",
+      if doc.workbookPr.autoCompressPictures: "1" else: "0")
+  if doc.workbookPr.refreshAllConnections:
+    wpattrs.add xlsxAttr("refreshAllConnections", "1")
+  if doc.workbookPr.defaultThemeVersion != "":
+    wpattrs.add xlsxAttr("defaultThemeVersion",
+      doc.workbookPr.defaultThemeVersion)
+  e.emptyTag("workbookPr", wpattrs)
+  if doc.hasWorkbookProtection:
+    var protAttrs = ""
+    if doc.workbookProtection.lockRevision:
+      protAttrs.add xlsxAttr("lockRevision", "1")
+    if doc.workbookProtection.lockStructure:
+      protAttrs.add xlsxAttr("lockStructure", "1")
+    if doc.workbookProtection.lockWindows:
+      protAttrs.add xlsxAttr("lockWindows", "1")
+    if doc.workbookProtection.revisionsAlgorithmName != "":
+      protAttrs.add xlsxAttr("revisionsAlgorithmName",
+        doc.workbookProtection.revisionsAlgorithmName)
+    if doc.workbookProtection.revisionsHashValue != "":
+      protAttrs.add xlsxAttr("revisionsHashValue",
+        doc.workbookProtection.revisionsHashValue)
+    if doc.workbookProtection.revisionsSaltValue != "":
+      protAttrs.add xlsxAttr("revisionsSaltValue",
+        doc.workbookProtection.revisionsSaltValue)
+    if doc.workbookProtection.revisionsSpinCount != 0:
+      protAttrs.add xlsxAttr("revisionsSpinCount",
+        $doc.workbookProtection.revisionsSpinCount)
+    if doc.workbookProtection.workbookAlgorithmName != "":
+      protAttrs.add xlsxAttr("workbookAlgorithmName",
+        doc.workbookProtection.workbookAlgorithmName)
+    if doc.workbookProtection.workbookHashValue != "":
+      protAttrs.add xlsxAttr("workbookHashValue",
+        doc.workbookProtection.workbookHashValue)
+    if doc.workbookProtection.workbookSaltValue != "":
+      protAttrs.add xlsxAttr("workbookSaltValue",
+        doc.workbookProtection.workbookSaltValue)
+    if doc.workbookProtection.workbookSpinCount != 0:
+      protAttrs.add xlsxAttr("workbookSpinCount",
+        $doc.workbookProtection.workbookSpinCount)
+    e.emptyTag("workbookProtection", protAttrs)
   e.openTag("bookViews")
-  e.emptyTag("workbookView",
-    xlsxAttr("xWindow", "0") & xlsxAttr("yWindow", "0") &
-    xlsxAttr("windowWidth", "14805") & xlsxAttr("windowHeight", "8010"))
+  if doc.bookViews.len > 0:
+    for v in doc.bookViews:
+      var vattrs = ""
+      if v.visibility != "": vattrs.add xlsxAttr("visibility", v.visibility)
+      if v.minimized: vattrs.add xlsxAttr("minimized", "1")
+      if v.hasShowHorizontalScroll:
+        vattrs.add xlsxAttr("showHorizontalScroll",
+          if v.showHorizontalScroll: "1" else: "0")
+      if v.hasShowVerticalScroll:
+        vattrs.add xlsxAttr("showVerticalScroll",
+          if v.showVerticalScroll: "1" else: "0")
+      if v.hasShowSheetTabs:
+        vattrs.add xlsxAttr("showSheetTabs",
+          if v.showSheetTabs: "1" else: "0")
+      if v.xWindow != "": vattrs.add xlsxAttr("xWindow", v.xWindow)
+      if v.yWindow != "": vattrs.add xlsxAttr("yWindow", v.yWindow)
+      if v.hasWindowWidth:
+        vattrs.add xlsxAttr("windowWidth", $v.windowWidth)
+      if v.hasWindowHeight:
+        vattrs.add xlsxAttr("windowHeight", $v.windowHeight)
+      if v.hasTabRatio: vattrs.add xlsxAttr("tabRatio", $v.tabRatio)
+      if v.hasFirstSheet:
+        vattrs.add xlsxAttr("firstSheet", $v.firstSheet)
+      if v.hasActiveTab: vattrs.add xlsxAttr("activeTab", $v.activeTab)
+      if v.hasAutoFilterDateGrouping:
+        vattrs.add xlsxAttr("autoFilterDateGrouping",
+          if v.autoFilterDateGrouping: "1" else: "0")
+      e.emptyTag("workbookView", vattrs)
+  else:
+    e.emptyTag("workbookView",
+      xlsxAttr("xWindow", "0") & xlsxAttr("yWindow", "0") &
+      xlsxAttr("windowWidth", "14805") & xlsxAttr("windowHeight", "8010"))
   e.closeTag("bookViews")
   e.openTag("sheets")
   for i, s in doc.sheets:
-    e.emptyTag("sheet",
-      xlsxAttr("name", s.name) & xlsxAttr("sheetId", $s.sheetId) &
-      xlsxAttr("r:id", "rId" & $(i + 1)))
+    var sattrs = xlsxAttr("name", s.name) &
+      xlsxAttr("sheetId", $s.sheetId)
+    if s.state != "": sattrs.add xlsxAttr("state", s.state)
+    sattrs.add xlsxAttr("r:id", "rId" & $(i + 1))
+    e.emptyTag("sheet", sattrs)
   e.closeTag("sheets")
   if doc.definedNames.len > 0:
     e.openTag("definedNames")
@@ -1616,7 +1971,29 @@ proc writeWorkbookXml(e: var XlsxEmit, doc: XlsxDoc) =
       if dn.comment != "": attrs.add xlsxAttr("comment", dn.comment)
       e.elemNode("definedName", dn.refersTo, attrs)
     e.closeTag("definedNames")
-  e.emptyTag("calcPr", xlsxAttr("calcId", "122211"))
+  var cattrs = ""
+  if doc.calcPr.calcId != 0:
+    cattrs.add xlsxAttr("calcId", $doc.calcPr.calcId)
+  if doc.calcPr.calcMode != "":
+    cattrs.add xlsxAttr("calcMode", doc.calcPr.calcMode)
+  if doc.calcPr.fullCalcOnLoad: cattrs.add xlsxAttr("fullCalcOnLoad", "1")
+  if doc.calcPr.refMode != "": cattrs.add xlsxAttr("refMode", doc.calcPr.refMode)
+  if doc.calcPr.iterate: cattrs.add xlsxAttr("iterate", "1")
+  if doc.calcPr.iterateCount != 0:
+    cattrs.add xlsxAttr("iterateCount", $doc.calcPr.iterateCount)
+  if doc.calcPr.iterateDelta != 0.0:
+    cattrs.add xlsxAttr("iterateDelta", $doc.calcPr.iterateDelta)
+  if doc.calcPr.hasConcurrentCalc:
+    cattrs.add xlsxAttr("concurrentCalc",
+      if doc.calcPr.concurrentCalc: "1" else: "0")
+  if doc.calcPr.concurrentManualCount != 0:
+    cattrs.add xlsxAttr("concurrentManualCount",
+      $doc.calcPr.concurrentManualCount)
+  if doc.calcPr.forceFullCalc: cattrs.add xlsxAttr("forceFullCalc", "1")
+  if doc.calcPr.calcCompleted: cattrs.add xlsxAttr("calcCompleted", "1")
+  if doc.calcPr.calcOnSave: cattrs.add xlsxAttr("calcOnSave", "1")
+  if doc.calcPr.fullPrecision: cattrs.add xlsxAttr("fullPrecision", "1")
+  e.emptyTag("calcPr", cattrs)
   e.closeTag("workbook")
 
 proc writeWorkbookRels(e: var XlsxEmit, doc: XlsxDoc) =
@@ -2145,6 +2522,18 @@ proc openXlsxForEditBytes*(data: seq[byte],
           fl.shading >= GradientVariants.len):
         raise newException(XlsxError,
           "unsupported gradient fill in styles: unmatched shading variant")
+    result.workbookPr = f.workbookPr
+    result.fileVersion = f.fileVersion
+    if not f.hasFileVersion:
+      result.fileVersion = XlsxFileVersion(appName: "xl", lastEdited: "6",
+        lowestEdited: "6", rupBuild: "14420")
+    result.hasWorkbookProtection = f.hasWorkbookProtection
+    result.workbookProtection = f.workbookProtection
+    result.bookViews = f.bookViews
+    result.calcPr = if f.hasCalcPr: f.calcPr else: XlsxCalcPr(calcId: 122211)
+    # The calc chain never survives an edit boundary (dropped below),
+    # so force a full recalculation on load in the saved package.
+    result.calcPr.fullCalcOnLoad = true
     # Sheets (workbook order, ids preserved).
     for name in f.sheetOrder:
       if not f.sheetParts.hasKey(name):
@@ -2152,11 +2541,13 @@ proc openXlsxForEditBytes*(data: seq[byte],
           "cannot edit chartsheet or dangling sheet: " & name)
       result.sheets.add XlsxWSheet(name: name,
         sheetId: f.sheetIds.getOrDefault(name),
+        state: f.sheetStates.getOrDefault(name),
         cells: initTable[int, XlsxWCell](),
         rowHeights: initTable[int, float](),
         rowHidden: initTable[int, bool](),
         rowStyleIdxs: initTable[int, int](),
-        rowCustomFormat: initTable[int, bool]())
+        rowCustomFormat: initTable[int, bool](),
+        rowProps: initTable[int, XlsxRowProps]())
       result.sheetIdx[name.toLowerAscii()] = result.sheets.high
     for name in f.sheetOrder:
       let s = f.getSheet(name)
@@ -2173,6 +2564,14 @@ proc openXlsxForEditBytes*(data: seq[byte],
         if r.customFormat:
           result.sheets[result.sheetIdx[name.toLowerAscii()]].rowCustomFormat[
             r.r] = true
+        if r.spans != "" or r.customHeight or r.outlineLevel >= 0 or
+            r.collapsed or r.thickTop or r.thickBot or r.ph:
+          result.sheets[result.sheetIdx[name.toLowerAscii()]].rowProps[r.r] =
+            XlsxRowProps(spans: r.spans, customHeight: r.customHeight,
+              outlineLevel: (if r.outlineLevel >= 0: r.outlineLevel else: 0),
+              hasOutlineLevel: r.outlineLevel >= 0,
+              collapsed: r.collapsed, thickTop: r.thickTop,
+              thickBot: r.thickBot, ph: r.ph)
       for c in s.cols:
         result.sheets[result.sheetIdx[name.toLowerAscii()]].cols.add c
       for m in s.merges:
@@ -2183,6 +2582,11 @@ proc openXlsxForEditBytes*(data: seq[byte],
         result.sheets[result.sheetIdx[name.toLowerAscii()]].conditionalFormats.add b
       for dv in s.dataValidations:
         result.sheets[result.sheetIdx[name.toLowerAscii()]].dataValidations.add dv
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].pr = s.pr
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasPr = s.hasPr
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].views = s.views
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].formatPr =
+        s.formatPr
       for row in s.rows:
         for c in row.cells:
           result.hydrateCell(f, name, c)

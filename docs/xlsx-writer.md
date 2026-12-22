@@ -187,7 +187,27 @@ hyperlinks incl. rels part, defined names with scopes).
   (excelize parity); `setColStyle(doc, sheet, min, max, idx)` appends a
   styled `<col>` entry and overwrites existing cells in those columns.
 
-See `tests/t_xlsx_write.nim` (47/47: W1 cells, W2 extras, W3 styles,
+## W3+ P2a struct carry (sheet/workbook core)
+
+Full excelize-style struct modeling for the worksheet/workbook core;
+unmodeled elements in these groups now round-trip through open-edit
+instead of dropping:
+
+- Worksheet: `sheetPr` (tabColor, outlinePr, pageSetUpPr, codeName,
+  filterMode, sync/transition flags), `sheetViews` (zoom, gridline and
+  ruler flags, pane, selections), full `sheetFormatPr` (default row
+  height, custom/zero height, thick flags, outline levels), row attrs
+  (`spans`, `customHeight`, `outlineLevel`, `collapsed`, `thickTop`/
+  `thickBot`, `ph` via `sheets[i].rowProps`), col `phonetic`.
+  `setRowHeight` now also records `customHeight`.
+- Workbook: `fileVersion`, full `workbookPr`, `workbookProtection`
+  (public fields on `XlsxDoc`), modeled `bookViews` (including
+  `activeTab`), sheet `state` (`setSheetState`), and full `calcPr`.
+  Open-edit forces `fullCalcOnLoad` since the calc chain is dropped.
+- Helpers: `setActiveSheet(doc, sheet)`, `freezePanes(doc, sheet, "C3")`
+  (replaces the first view pane/selections; `A1` fails loudly).
+
+See `tests/t_xlsx_write.nim` (53/53: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
-W3+ P0/P1 fidelity and styles depth).
+W3+ P0/P1 fidelity and styles depth, P2a struct carry).

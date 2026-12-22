@@ -767,6 +767,167 @@ suite "xlsx writer W3+ P1 styles depth":
     expect XlsxError:
       doc.setColStyle("Sheet1", 3, 2, idx)
 
+suite "xlsx writer W3+ P2a struct carry":
+  test "fixture1 sheet/workbook structs survive open-edit":
+    var doc = openXlsxForEdit("tests/fixtures/xlsx/fixture1.xlsx")
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let sheet = f.getSheet("Fruit")
+    check sheet.state == "visible"
+    check sheet.hasPr
+    check sheet.pr.hasPageSetUpPr
+    check not sheet.pr.pageSetUpPr.fitToPage
+    check sheet.views.len == 1
+    check sheet.views[0].zoomScale == 100.0
+    check sheet.views[0].hasShowGridLines
+    check sheet.views[0].showGridLines
+    check sheet.views[0].selections.len == 1
+    check sheet.views[0].selections[0].activeCell == "A1"
+    check sheet.views[0].selections[0].sqref == "A1"
+    check sheet.formatPr.hasDefaultColWidth
+    check sheet.formatPr.defaultColWidth == 11.53515625
+    check sheet.formatPr.hasDefaultRowHeight
+    check sheet.formatPr.defaultRowHeight == 12.8
+    check not sheet.formatPr.customHeight
+    check f.workbookPr.showObjects == "all"
+    check f.hasWorkbookProtection
+    check f.bookViews.len == 1
+    check f.bookViews[0].hasWindowWidth
+    check f.bookViews[0].windowWidth == 16384
+    check f.bookViews[0].hasActiveTab
+    check f.bookViews[0].activeTab == 0
+    check f.fileVersion.appName == "Calc"
+    check f.calcPr.iterateCount == 100
+    check f.calcPr.refMode == "A1"
+    check f.calcPr.iterateDelta == 0.001
+    check f.calcPr.fullCalcOnLoad # forced at the edit boundary
+    let arch = openZipBytes(img)
+    check "appName=\"Calc\"" in bytesToStr(
+      arch.readEntry("xl/workbook.xml"))
+
+  test "sheet state and active sheet round-trip":
+    var doc = newXlsxDoc()
+    doc.addSheet("Second")
+    doc.addSheet("Third")
+    doc.setCellStr("Sheet1", "A1", "one")
+    doc.setSheetState("Second", "hidden")
+    doc.setActiveSheet("Third")
+    expect XlsxError:
+      doc.setSheetState("Second", "bogus")
+    expect XlsxError:
+      doc.setSheetState("Nope", "hidden")
+    expect XlsxError:
+      doc.setActiveSheet("Nope")
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getSheet("Second").state == "hidden"
+    check f.bookViews[0].activeTab == 2
+    let arch = openZipBytes(img)
+    check "state=\"hidden\"" in bytesToStr(arch.readEntry("xl/workbook.xml"))
+    check "tabSelected=\"1\"" in bytesToStr(
+      arch.readEntry("xl/worksheets/sheet3.xml"))
+    check "tabSelected=\"1\"" notin bytesToStr(
+      arch.readEntry("xl/worksheets/sheet1.xml"))
+
+  test "freeze panes model and emit":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "x")
+    doc.freezePanes("Sheet1", "C3")
+    expect XlsxError:
+      doc.freezePanes("Sheet1", "A1")
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let views = f.getSheet("Sheet1").views
+    check views.len == 1
+    check views[0].hasPane
+    check views[0].pane.xSplit == 2.0
+    check views[0].pane.ySplit == 2.0
+    check views[0].pane.topLeftCell == "C3"
+    check views[0].pane.activePane == "bottomRight"
+    check views[0].pane.state == "frozen"
+    check views[0].selections.len == 3
+    check views[0].selections[2].sqref == "C3"
+    var doc2 = newXlsxDoc()
+    doc2.freezePanes("Sheet1", "A3")
+    let g = openXlsxBytes(doc2.saveXlsxBytes())
+    defer: g.closeXlsx()
+    let v2 = g.getSheet("Sheet1").views[0]
+    check v2.pane.activePane == "bottomLeft"
+    check v2.pane.xSplit == 0.0
+    check v2.pane.ySplit == 2.0
+
+  test "row extra attrs round-trip":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "x")
+    doc.sheets[0].rowProps[1] = XlsxRowProps(spans: "1:1",
+      customHeight: true, outlineLevel: 2, hasOutlineLevel: true,
+      collapsed: true, thickTop: true, thickBot: true, ph: true)
+    let f = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f.closeXlsx()
+    let row = f.getSheet("Sheet1").rows[0]
+    check row.spans == "1:1"
+    check row.customHeight
+    check row.outlineLevel == 2
+    check row.collapsed
+    check row.thickTop and row.thickBot
+    check row.ph
+
+  test "calcPr default and workbook protection round-trip":
+    var doc = newXlsxDoc()
+    doc.setCellInt("Sheet1", "A1", 1)
+    let f0 = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f0.closeXlsx()
+    check f0.calcPr.calcId == 122211
+    check not f0.calcPr.fullCalcOnLoad
+    f0.closeXlsx()
+    doc.workbookProtection = XlsxWorkbookProtection(lockStructure: true,
+      workbookAlgorithmName: "SHA-512", workbookHashValue: "abc",
+      workbookSaltValue: "def", workbookSpinCount: 100000)
+    doc.hasWorkbookProtection = true
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let wb = bytesToStr(arch.readEntry("xl/workbook.xml"))
+    check "workbookProtection" in wb
+    check "lockStructure=\"1\"" in wb
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.hasWorkbookProtection
+    check f.workbookProtection.lockStructure
+    check f.workbookProtection.workbookHashValue == "abc"
+    check f.workbookProtection.workbookSpinCount == 100000
+
+  test "sheetPr tabColor/outlinePr/pageSetUpPr round-trip":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "x")
+    doc.sheets[0].hasPr = true
+    doc.sheets[0].pr.codeName = "SheetObj"
+    doc.sheets[0].pr.filterMode = true
+    doc.sheets[0].pr.hasTabColor = true
+    doc.sheets[0].pr.tabColorSpec = themeColorSpec(5)
+    doc.sheets[0].pr.hasOutlinePr = true
+    doc.sheets[0].pr.outlinePr.hasSummaryRight = true
+    doc.sheets[0].pr.outlinePr.summaryRight = false
+    doc.sheets[0].pr.hasPageSetUpPr = true
+    doc.sheets[0].pr.pageSetUpPr.fitToPage = true
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    check "tabColor" in bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let pr = f.getSheet("Sheet1").pr
+    check pr.codeName == "SheetObj"
+    check pr.filterMode
+    check pr.hasTabColor
+    check pr.tabColorSpec.kind == "theme"
+    check pr.tabColorSpec.theme == 5
+    check pr.hasOutlinePr
+    check pr.outlinePr.hasSummaryRight
+    check not pr.outlinePr.summaryRight
+    check pr.pageSetUpPr.fitToPage
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

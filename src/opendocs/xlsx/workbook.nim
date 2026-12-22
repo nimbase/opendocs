@@ -47,6 +47,23 @@ proc workbookPath(f: XlsxFile): string =
         return normPkgPath(r.target)
   "xl/workbook.xml"
 
+proc wbInt(n: XmlNode, name: string): tuple[has: bool, val: int] =
+  ## Optional-integer workbook attribute: presence flag plus value;
+  ## malformed values raise loudly.
+  let raw = optAttr(n, name)
+  if raw == "": return (false, 0)
+  try: (true, parseInt(raw))
+  except ValueError:
+    raise newException(XlsxError, "bad " & name & " in workbook: " & raw)
+
+proc wbFloat(n: XmlNode, name: string): tuple[has: bool, val: float] =
+  ## Optional-float workbook attribute (see `wbInt`).
+  let raw = optAttr(n, name)
+  if raw == "": return (false, 0.0)
+  try: (true, parseFloat(raw))
+  except ValueError:
+    raise newException(XlsxError, "bad " & name & " in workbook: " & raw)
+
 proc loadWorkbook(f: XlsxFile) =
   ## Eager workbook parse: sheet order/ids/parts + date system.
   let wbPath = workbookPath(f)
@@ -58,6 +75,114 @@ proc loadWorkbook(f: XlsxFile) =
       wbPath & " root is <" & root.tag & ">, want <workbook>")
   let pr = firstChildL(root, "workbookPr")
   f.date1904 = boolAttr(pr, "date1904")
+  f.hasWorkbookPr = pr != nil
+  if pr != nil:
+    f.workbookPr.showObjects = optAttr(pr, "showObjects")
+    let (hSbot, vSbot) = optApply(pr, "showBorderUnselectedTables")
+    f.workbookPr.hasShowBorderUnselectedTables = hSbot
+    f.workbookPr.showBorderUnselectedTables = vSbot
+    f.workbookPr.filterPrivacy = boolAttr(pr, "filterPrivacy")
+    f.workbookPr.promptedSolutions = boolAttr(pr, "promptedSolutions")
+    let (hSia, vSia) = optApply(pr, "showInkAnnotation")
+    f.workbookPr.hasShowInkAnnotation = hSia
+    f.workbookPr.showInkAnnotation = vSia
+    f.workbookPr.backupFile = boolAttr(pr, "backupFile")
+    let (hSel, vSel) = optApply(pr, "saveExternalLinkValues")
+    f.workbookPr.hasSaveExternalLinkValues = hSel
+    f.workbookPr.saveExternalLinkValues = vSel
+    f.workbookPr.updateLinks = optAttr(pr, "updateLinks")
+    f.workbookPr.codeName = optAttr(pr, "codeName")
+    f.workbookPr.hidePivotFieldList = boolAttr(pr, "hidePivotFieldList")
+    f.workbookPr.showPivotChartFilter = boolAttr(pr, "showPivotChartFilter")
+    f.workbookPr.allowRefreshQuery = boolAttr(pr, "allowRefreshQuery")
+    f.workbookPr.publishItems = boolAttr(pr, "publishItems")
+    f.workbookPr.checkCompatibility = boolAttr(pr, "checkCompatibility")
+    let (hAc, vAc) = optApply(pr, "autoCompressPictures")
+    f.workbookPr.hasAutoCompressPictures = hAc
+    f.workbookPr.autoCompressPictures = vAc
+    f.workbookPr.refreshAllConnections = boolAttr(pr,
+      "refreshAllConnections")
+    f.workbookPr.defaultThemeVersion = optAttr(pr, "defaultThemeVersion")
+  let fv = firstChildL(root, "fileVersion")
+  f.hasFileVersion = fv != nil
+  if fv != nil:
+    f.fileVersion.appName = optAttr(fv, "appName")
+    f.fileVersion.codeName = optAttr(fv, "codeName")
+    f.fileVersion.lastEdited = optAttr(fv, "lastEdited")
+    f.fileVersion.lowestEdited = optAttr(fv, "lowestEdited")
+    f.fileVersion.rupBuild = optAttr(fv, "rupBuild")
+  let wp = firstChildL(root, "workbookProtection")
+  f.hasWorkbookProtection = wp != nil
+  if wp != nil:
+    f.workbookProtection.lockRevision = boolAttr(wp, "lockRevision")
+    f.workbookProtection.lockStructure = boolAttr(wp, "lockStructure")
+    f.workbookProtection.lockWindows = boolAttr(wp, "lockWindows")
+    f.workbookProtection.revisionsAlgorithmName = optAttr(wp,
+      "revisionsAlgorithmName")
+    f.workbookProtection.revisionsHashValue = optAttr(wp,
+      "revisionsHashValue")
+    f.workbookProtection.revisionsSaltValue = optAttr(wp,
+      "revisionsSaltValue")
+    f.workbookProtection.revisionsSpinCount =
+      wbInt(wp, "revisionsSpinCount").val
+    f.workbookProtection.workbookAlgorithmName = optAttr(wp,
+      "workbookAlgorithmName")
+    f.workbookProtection.workbookHashValue = optAttr(wp, "workbookHashValue")
+    f.workbookProtection.workbookSaltValue = optAttr(wp, "workbookSaltValue")
+    f.workbookProtection.workbookSpinCount =
+      wbInt(wp, "workbookSpinCount").val
+  let bvs = firstChildL(root, "bookViews")
+  if bvs != nil:
+    for vn in childElemsL(bvs, "workbookView"):
+      var view = XlsxBookView(visibility: optAttr(vn, "visibility"),
+        minimized: boolAttr(vn, "minimized"),
+        xWindow: optAttr(vn, "xWindow"), yWindow: optAttr(vn, "yWindow"))
+      let (h1, v1) = optApply(vn, "showHorizontalScroll")
+      view.hasShowHorizontalScroll = h1
+      view.showHorizontalScroll = v1
+      let (h2, v2) = optApply(vn, "showVerticalScroll")
+      view.hasShowVerticalScroll = h2
+      view.showVerticalScroll = v2
+      let (h3, v3) = optApply(vn, "showSheetTabs")
+      view.hasShowSheetTabs = h3
+      view.showSheetTabs = v3
+      let (h4, v4) = wbInt(vn, "windowWidth")
+      view.hasWindowWidth = h4
+      view.windowWidth = v4
+      let (h5, v5) = wbInt(vn, "windowHeight")
+      view.hasWindowHeight = h5
+      view.windowHeight = v5
+      let (h6, v6) = wbFloat(vn, "tabRatio")
+      view.hasTabRatio = h6
+      view.tabRatio = v6
+      let (h7, v7) = wbInt(vn, "firstSheet")
+      view.hasFirstSheet = h7
+      view.firstSheet = v7
+      let (h8, v8) = wbInt(vn, "activeTab")
+      view.hasActiveTab = h8
+      view.activeTab = v8
+      let (h9, v9) = optApply(vn, "autoFilterDateGrouping")
+      view.hasAutoFilterDateGrouping = h9
+      view.autoFilterDateGrouping = v9
+      f.bookViews.add view
+  let cp = firstChildL(root, "calcPr")
+  f.hasCalcPr = cp != nil
+  if cp != nil:
+    f.calcPr.calcId = wbInt(cp, "calcId").val
+    f.calcPr.calcMode = optAttr(cp, "calcMode")
+    f.calcPr.fullCalcOnLoad = boolAttr(cp, "fullCalcOnLoad")
+    f.calcPr.refMode = optAttr(cp, "refMode")
+    f.calcPr.iterate = boolAttr(cp, "iterate")
+    f.calcPr.iterateCount = wbInt(cp, "iterateCount").val
+    f.calcPr.iterateDelta = wbFloat(cp, "iterateDelta").val
+    let (hCc, vCc) = optApply(cp, "concurrentCalc")
+    f.calcPr.hasConcurrentCalc = hCc
+    f.calcPr.concurrentCalc = vCc
+    f.calcPr.concurrentManualCount = wbInt(cp, "concurrentManualCount").val
+    f.calcPr.forceFullCalc = boolAttr(cp, "forceFullCalc")
+    f.calcPr.calcCompleted = boolAttr(cp, "calcCompleted")
+    f.calcPr.calcOnSave = boolAttr(cp, "calcOnSave")
+    f.calcPr.fullPrecision = boolAttr(cp, "fullPrecision")
   let sheets = firstChildL(root, "sheets")
   if sheets == nil:
     raise newException(XlsxError, wbPath & " has no sheets")
@@ -78,6 +203,8 @@ proc loadWorkbook(f: XlsxFile) =
     let rid = optAttr(s, "r:id")
     f.sheetOrder.add name
     f.sheetIds[name] = intAttr(s, "sheetId", 0)
+    let state = optAttr(s, "state")
+    if state != "": f.sheetStates[name] = state
     if rid != "" and relTargets.hasKey(rid):
       f.sheetParts[name] = relTargets[rid]
     # else: chartsheet/dialogsheet or dangling ref; getters report it.

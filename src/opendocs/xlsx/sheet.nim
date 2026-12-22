@@ -146,22 +146,47 @@ proc parseCol(colNode: XmlNode, part: string): XlsxCol =
     customWidth: boolAttr(colNode, "customWidth"),
     outlineLevel: if hasOutline: outline else: 0,
     collapsed: boolAttr(colNode, "collapsed"),
-    styleIdx: styleVal, hasStyle: hasStyleVal)
+    styleIdx: styleVal, hasStyle: hasStyleVal,
+    phonetic: boolAttr(colNode, "phonetic"))
 
-proc parseSheetFormatPr(formatNode: XmlNode, part: string): tuple[
-    hasDefaultWidth: bool, defaultWidth: float, hasBaseWidth: bool,
-    baseWidth: int] =
-  ## Sheet defaults used only when no explicit column width matches.
-  if formatNode == nil: return (false, 0.0, false, 0)
-  let (hasDefault, defaultWidth) =
+proc parseSheetFormatPr(formatNode: XmlNode,
+    part: string): XlsxSheetFormatPr =
+  ## Full `<sheetFormatPr>` record (excelize `xlsxSheetFormatPr`).
+  ## Width/height attrs keep presence flags; malformed values raise.
+  if formatNode == nil: return
+  let (hasDefW, defW) =
     try: optFloatAttr(formatNode, "defaultColWidth")
     except ValueError as e:
       raise newException(XlsxError, e.msg & " in " & part)
-  let (hasBase, baseWidth) =
+  let (hasBase, base) =
     try: optIntAttr(formatNode, "baseColWidth")
     except ValueError as e:
       raise newException(XlsxError, e.msg & " in " & part)
-  (hasDefault, defaultWidth, hasBase, baseWidth)
+  let (hasDefH, defH) =
+    try: optFloatAttr(formatNode, "defaultRowHeight")
+    except ValueError as e:
+      raise newException(XlsxError, e.msg & " in " & part)
+  let (hasOlR, olR) =
+    try: optIntAttr(formatNode, "outlineLevelRow")
+    except ValueError as e:
+      raise newException(XlsxError, e.msg & " in " & part)
+  let (hasOlC, olC) =
+    try: optIntAttr(formatNode, "outlineLevelCol")
+    except ValueError as e:
+      raise newException(XlsxError, e.msg & " in " & part)
+  discard (hasOlR, hasOlC)
+  result.hasDefaultColWidth = hasDefW
+  result.defaultColWidth = defW
+  result.hasBaseColWidth = hasBase
+  result.baseColWidth = base
+  result.hasDefaultRowHeight = hasDefH
+  result.defaultRowHeight = defH
+  result.customHeight = boolAttr(formatNode, "customHeight")
+  result.zeroHeight = boolAttr(formatNode, "zeroHeight")
+  result.thickTop = boolAttr(formatNode, "thickTop")
+  result.thickBottom = boolAttr(formatNode, "thickBottom")
+  result.outlineLevelRow = olR
+  result.outlineLevelCol = olC
 
 proc sheetRelsPath(part: string): string =
   ## `xl/worksheets/sheet1.xml` -> `xl/worksheets/_rels/sheet1.xml.rels`.
@@ -276,11 +301,107 @@ proc parseSheet(f: XlsxFile, name: string): XlsxSheet =
     raise newException(XlsxError,
       part & " root is <" & root.tag & ">, want <worksheet>")
   result = XlsxSheet(name: name, sheetId: f.sheetIds.getOrDefault(name),
-    part: part, parsed: true)
+    state: f.sheetStates.getOrDefault(name), part: part, parsed: true)
   let dim = firstChildL(root, "dimension")
   if dim != nil: result.dimension = optAttr(dim, "ref")
   let pr = firstChildL(root, "sheetPr")
-  if pr != nil: result.codeName = optAttr(pr, "codeName")
+  result.hasPr = pr != nil
+  if pr != nil:
+    result.pr.syncHorizontal = boolAttr(pr, "syncHorizontal")
+    result.pr.syncVertical = boolAttr(pr, "syncVertical")
+    result.pr.syncRef = optAttr(pr, "syncRef")
+    result.pr.transitionEvaluation = boolAttr(pr, "transitionEvaluation")
+    result.pr.transitionEntry = boolAttr(pr, "transitionEntry")
+    let (hPub, vPub) = optApply(pr, "published")
+    result.pr.hasPublished = hPub
+    result.pr.published = vPub
+    result.pr.codeName = optAttr(pr, "codeName")
+    result.codeName = result.pr.codeName
+    result.pr.filterMode = boolAttr(pr, "filterMode")
+    let (hEfc, vEfc) = optApply(pr, "enableFormatConditionsCalculation")
+    result.pr.hasEnableFormatConditionsCalculation = hEfc
+    result.pr.enableFormatConditionsCalculation = vEfc
+    let tabNode = firstChildL(pr, "tabColor")
+    if tabNode != nil:
+      result.pr.hasTabColor = true
+      result.pr.tabColor = resolveColor(f, tabNode)
+      result.pr.tabColorSpec = parseColorSpec(tabNode)
+    let olNode = firstChildL(pr, "outlinePr")
+    if olNode != nil:
+      result.pr.hasOutlinePr = true
+      let (h1, v1) = optApply(olNode, "applyStyles")
+      result.pr.outlinePr.hasApplyStyles = h1
+      result.pr.outlinePr.applyStyles = v1
+      let (h2, v2) = optApply(olNode, "summaryBelow")
+      result.pr.outlinePr.hasSummaryBelow = h2
+      result.pr.outlinePr.summaryBelow = v2
+      let (h3, v3) = optApply(olNode, "summaryRight")
+      result.pr.outlinePr.hasSummaryRight = h3
+      result.pr.outlinePr.summaryRight = v3
+      let (h4, v4) = optApply(olNode, "showOutlineSymbols")
+      result.pr.outlinePr.hasShowOutlineSymbols = h4
+      result.pr.outlinePr.showOutlineSymbols = v4
+    let psNode = firstChildL(pr, "pageSetUpPr")
+    if psNode != nil:
+      result.pr.hasPageSetUpPr = true
+      result.pr.pageSetUpPr.autoPageBreaks = boolAttr(psNode,
+        "autoPageBreaks")
+      result.pr.pageSetUpPr.fitToPage = boolAttr(psNode, "fitToPage")
+  let viewsNode = firstChildL(root, "sheetViews")
+  if viewsNode != nil:
+    for vn in childElemsL(viewsNode, "sheetView"):
+      var view = XlsxSheetView(
+        windowProtection: boolAttr(vn, "windowProtection"),
+        showFormulas: boolAttr(vn, "showFormulas"),
+        rightToLeft: boolAttr(vn, "rightToLeft"),
+        tabSelected: boolAttr(vn, "tabSelected"),
+        showOutlineSymbols: boolAttr(vn, "showOutlineSymbols"),
+        view: optAttr(vn, "view"), topLeftCell: optAttr(vn, "topLeftCell"),
+        colorId: intAttr(vn, "colorId", 0),
+        zoomScale: floatAttr(vn, "zoomScale", 0.0),
+        zoomScaleNormal: floatAttr(vn, "zoomScaleNormal", 0.0),
+        zoomScalePageLayoutView: floatAttr(vn, "zoomScalePageLayoutView",
+          0.0),
+        zoomScaleSheetLayoutView: floatAttr(vn, "zoomScaleSheetLayoutView",
+          0.0),
+        workbookViewId: intAttr(vn, "workbookViewId", 0))
+      let (ha, va) = optApply(vn, "showGridLines")
+      view.hasShowGridLines = ha
+      view.showGridLines = va
+      let (hb, vb) = optApply(vn, "showRowColHeaders")
+      view.hasShowRowColHeaders = hb
+      view.showRowColHeaders = vb
+      let (hc, vc) = optApply(vn, "showZeros")
+      view.hasShowZeros = hc
+      view.showZeros = vc
+      let (hd, vd) = optApply(vn, "showRuler")
+      view.hasShowRuler = hd
+      view.showRuler = vd
+      let (he, ve) = optApply(vn, "showWhiteSpace")
+      view.hasShowWhiteSpace = he
+      view.showWhiteSpace = ve
+      let (hf, vf) = optApply(vn, "defaultGridColor")
+      view.hasDefaultGridColor = hf
+      view.defaultGridColor = vf
+      let paneNode = firstChildL(vn, "pane")
+      if paneNode != nil:
+        view.hasPane = true
+        view.pane = XlsxPane(
+          xSplit: floatAttr(paneNode, "xSplit", 0.0),
+          ySplit: floatAttr(paneNode, "ySplit", 0.0),
+          topLeftCell: optAttr(paneNode, "topLeftCell"),
+          activePane: optAttr(paneNode, "activePane"),
+          state: optAttr(paneNode, "state"))
+      for sn in childElemsL(vn, "selection"):
+        let (hasId, idVal) =
+          try: optIntAttr(sn, "activeCellId")
+          except ValueError as e:
+            raise newException(XlsxError, e.msg & " in " & part)
+        view.selections.add XlsxSelection(pane: optAttr(sn, "pane"),
+          activeCell: optAttr(sn, "activeCell"),
+          activeCellId: idVal, hasActiveCellId: hasId,
+          sqref: optAttr(sn, "sqref"))
+      result.views.add view
   let data = firstChildL(root, "sheetData")
   if data != nil:
     var posRow = 0
@@ -294,7 +415,14 @@ proc parseSheet(f: XlsxFile, name: string): XlsxSheet =
       var row = XlsxRow(r: rn, hidden: boolAttr(rNode, "hidden"),
         height: floatAttr(rNode, "ht", -1.0),
         styleIdx: intAttr(rNode, "s", -1),
-        customFormat: boolAttr(rNode, "customFormat"))
+        customFormat: boolAttr(rNode, "customFormat"),
+        spans: optAttr(rNode, "spans"),
+        customHeight: boolAttr(rNode, "customHeight"),
+        outlineLevel: intAttr(rNode, "outlineLevel", -1),
+        collapsed: boolAttr(rNode, "collapsed"),
+        thickTop: boolAttr(rNode, "thickTop"),
+        thickBot: boolAttr(rNode, "thickBot"),
+        ph: boolAttr(rNode, "ph"))
       var posCol = 0
       for cNode in childElemsL(rNode, "c"):
         posCol += 1
@@ -303,12 +431,11 @@ proc parseSheet(f: XlsxFile, name: string): XlsxSheet =
         row.cells.add c
       result.rows.add row
   let formatNode = firstChildL(root, "sheetFormatPr")
-  let (hasDefaultWidth, defaultWidth, hasBaseWidth, baseWidth) =
-    parseSheetFormatPr(formatNode, part)
-  result.hasDefaultColWidth = hasDefaultWidth
-  result.defaultColWidth = defaultWidth
-  result.hasBaseColWidth = hasBaseWidth
-  result.baseColWidth = baseWidth
+  result.formatPr = parseSheetFormatPr(formatNode, part)
+  result.hasDefaultColWidth = result.formatPr.hasDefaultColWidth
+  result.defaultColWidth = result.formatPr.defaultColWidth
+  result.hasBaseColWidth = result.formatPr.hasBaseColWidth
+  result.baseColWidth = result.formatPr.baseColWidth
   let colsNode = firstChildL(root, "cols")
   if colsNode != nil:
     for colNode in childElemsL(colsNode, "col"):

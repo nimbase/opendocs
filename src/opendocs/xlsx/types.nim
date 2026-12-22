@@ -49,6 +49,13 @@ type
     height*: float ## -1 = absent
     styleIdx*: int ## `s` attr, -1 = absent
     customFormat*: bool ## `customFormat` attr
+    spans*: string ## `spans` attr, "" when absent
+    customHeight*: bool ## `customHeight` attr
+    outlineLevel*: int ## `outlineLevel` attr, -1 = absent
+    collapsed*: bool ## `collapsed` attr
+    thickTop*: bool ## `thickTop` attr
+    thickBot*: bool ## `thickBot` attr (row spelling)
+    ph*: bool ## `ph` attr (phonetic)
 
   XlsxMerge* = object
     `ref`*: string ## range as written (`A1:B2` or `A1`)
@@ -143,6 +150,7 @@ type
     collapsed*: bool
     styleIdx*: int ## `style` attr (cellXfs index), valid only when hasStyle
     hasStyle*: bool
+    phonetic*: bool ## `phonetic` attr
 
   XlsxColorSpec* = object
     ## Raw color as written in styles.xml (excelize `xlsxColor` parity):
@@ -305,6 +313,196 @@ type
     hasFont*: bool
     font*: XlsxFont
 
+  XlsxOutlinePr* = object
+    ## `sheetPr/outlinePr` flags (excelize `xlsxOutlinePr` parity).
+    applyStyles*: bool
+    hasApplyStyles*: bool
+    summaryBelow*: bool
+    hasSummaryBelow*: bool
+    summaryRight*: bool
+    hasSummaryRight*: bool
+    showOutlineSymbols*: bool
+    hasShowOutlineSymbols*: bool
+
+  XlsxPageSetUpPr* = object
+    ## `sheetPr/pageSetUpPr` flags (excelize `xlsxPageSetUpPr` parity).
+    autoPageBreaks*: bool
+    fitToPage*: bool
+
+  XlsxSheetPr* = object
+    ## `sheetPr` properties (excelize `xlsxSheetPr` parity).
+    syncHorizontal*: bool
+    syncVertical*: bool
+    syncRef*: string
+    transitionEvaluation*: bool
+    transitionEntry*: bool
+    published*: bool
+    hasPublished*: bool
+    codeName*: string
+    filterMode*: bool
+    enableFormatConditionsCalculation*: bool
+    hasEnableFormatConditionsCalculation*: bool
+    tabColor*: Color ## resolved tab color, invalid when absent
+    tabColorSpec*: XlsxColorSpec ## raw tab color (writer path)
+    hasTabColor*: bool
+    outlinePr*: XlsxOutlinePr
+    hasOutlinePr*: bool
+    pageSetUpPr*: XlsxPageSetUpPr
+    hasPageSetUpPr*: bool
+
+  XlsxPane* = object
+    ## `sheetView/pane` freeze/split state (excelize `xlsxPane` parity).
+    xSplit*: float
+    ySplit*: float
+    topLeftCell*: string
+    activePane*: string
+    state*: string ## "frozen" or "split", "" when absent
+
+  XlsxSelection* = object
+    ## `sheetView/selection` (excelize `xlsxSelection` parity).
+    pane*: string
+    activeCell*: string
+    activeCellId*: int
+    hasActiveCellId*: bool
+    sqref*: string
+
+  XlsxSheetView* = object
+    ## One `sheetViews/sheetView` (excelize `xlsxSheetView` parity).
+    ## Pointer-bool attributes carry `has*` flags; plain bools emit
+    ## only when true.
+    windowProtection*: bool
+    showFormulas*: bool
+    showGridLines*: bool
+    hasShowGridLines*: bool
+    showRowColHeaders*: bool
+    hasShowRowColHeaders*: bool
+    showZeros*: bool
+    hasShowZeros*: bool
+    rightToLeft*: bool
+    tabSelected*: bool
+    showRuler*: bool
+    hasShowRuler*: bool
+    showWhiteSpace*: bool
+    hasShowWhiteSpace*: bool
+    showOutlineSymbols*: bool
+    defaultGridColor*: bool
+    hasDefaultGridColor*: bool
+    view*: string
+    topLeftCell*: string
+    colorId*: int
+    zoomScale*: float
+    zoomScaleNormal*: float
+    zoomScalePageLayoutView*: float
+    zoomScaleSheetLayoutView*: float
+    workbookViewId*: int
+    pane*: XlsxPane
+    hasPane*: bool
+    selections*: seq[XlsxSelection]
+
+  XlsxSheetFormatPr* = object
+    ## `sheetFormatPr` defaults (excelize `xlsxSheetFormatPr` parity).
+    baseColWidth*: int
+    hasBaseColWidth*: bool
+    defaultColWidth*: float
+    hasDefaultColWidth*: bool
+    defaultRowHeight*: float
+    hasDefaultRowHeight*: bool
+    customHeight*: bool
+    zeroHeight*: bool
+    thickTop*: bool
+    thickBottom*: bool
+    outlineLevelRow*: int
+    outlineLevelCol*: int
+
+  XlsxCalcPr* = object
+    ## Workbook `calcPr` (excelize `xlsxCalcPr` parity).
+    calcId*: int
+    calcMode*: string
+    fullCalcOnLoad*: bool
+    refMode*: string
+    iterate*: bool
+    iterateCount*: int
+    iterateDelta*: float
+    concurrentCalc*: bool
+    hasConcurrentCalc*: bool
+    concurrentManualCount*: int
+    forceFullCalc*: bool
+    calcCompleted*: bool
+    calcOnSave*: bool
+    fullPrecision*: bool
+
+  XlsxWorkbookPr* = object
+    ## Workbook `workbookPr` (excelize `xlsxWorkbookPr` parity).
+    ## `date1904` lives on the file/doc directly, not here.
+    showObjects*: string
+    showBorderUnselectedTables*: bool
+    hasShowBorderUnselectedTables*: bool
+    filterPrivacy*: bool
+    promptedSolutions*: bool
+    showInkAnnotation*: bool
+    hasShowInkAnnotation*: bool
+    backupFile*: bool
+    saveExternalLinkValues*: bool
+    hasSaveExternalLinkValues*: bool
+    updateLinks*: string
+    codeName*: string
+    hidePivotFieldList*: bool
+    showPivotChartFilter*: bool
+    allowRefreshQuery*: bool
+    publishItems*: bool
+    checkCompatibility*: bool
+    autoCompressPictures*: bool
+    hasAutoCompressPictures*: bool
+    refreshAllConnections*: bool
+    defaultThemeVersion*: string
+
+  XlsxBookView* = object
+    ## One `bookViews/workbookView` (excelize `xlsxWorkBookView` parity).
+    visibility*: string
+    minimized*: bool
+    showHorizontalScroll*: bool
+    hasShowHorizontalScroll*: bool
+    showVerticalScroll*: bool
+    hasShowVerticalScroll*: bool
+    showSheetTabs*: bool
+    hasShowSheetTabs*: bool
+    xWindow*: string
+    yWindow*: string
+    windowWidth*: int
+    hasWindowWidth*: bool
+    windowHeight*: int
+    hasWindowHeight*: bool
+    tabRatio*: float
+    hasTabRatio*: bool
+    firstSheet*: int
+    hasFirstSheet*: bool
+    activeTab*: int
+    hasActiveTab*: bool
+    autoFilterDateGrouping*: bool
+    hasAutoFilterDateGrouping*: bool
+
+  XlsxWorkbookProtection* = object
+    ## Workbook `workbookProtection` (excelize parity).
+    lockRevision*: bool
+    lockStructure*: bool
+    lockWindows*: bool
+    revisionsAlgorithmName*: string
+    revisionsHashValue*: string
+    revisionsSaltValue*: string
+    revisionsSpinCount*: int
+    workbookAlgorithmName*: string
+    workbookHashValue*: string
+    workbookSaltValue*: string
+    workbookSpinCount*: int
+
+  XlsxFileVersion* = object
+    ## Workbook `fileVersion` (excelize `xlsxFileVersion` parity).
+    appName*: string
+    codeName*: string
+    lastEdited*: string
+    lowestEdited*: string
+    rupBuild*: string
+
   XlsxSheet* = object
     name*: string
     sheetId*: int
@@ -313,6 +511,10 @@ type
     parsed*: bool
     dimension*: string ## used-range ref, "" = absent
     codeName*: string ## VBA object name from `<sheetPr>`, "" = absent
+    pr*: XlsxSheetPr ## parsed `<sheetPr>`, valid when hasPr
+    hasPr*: bool
+    views*: seq[XlsxSheetView] ## parsed `<sheetViews>` in file order
+    formatPr*: XlsxSheetFormatPr ## parsed `<sheetFormatPr>`
     rows*: seq[XlsxRow]
     merges*: seq[XlsxMerge] ## in file order; first listed wins overlaps
     hyperlinks*: seq[XlsxHyperlink] ## in file order
@@ -393,6 +595,16 @@ type
     sheetOrder*: seq[string] ## all sheets in workbook order
     sheetParts*: Table[string, string] ## canonical name -> sheet part path
     sheetIds*: Table[string, int] ## canonical name -> sheetId
+    sheetStates*: Table[string, string] ## canonical name -> sheet state
+    workbookPr*: XlsxWorkbookPr ## parsed `<workbookPr>` attrs
+    hasWorkbookPr*: bool
+    fileVersion*: XlsxFileVersion ## parsed `<fileVersion>` attrs
+    hasFileVersion*: bool
+    workbookProtection*: XlsxWorkbookProtection ## parsed protection
+    hasWorkbookProtection*: bool
+    bookViews*: seq[XlsxBookView] ## parsed `<bookViews>` in file order
+    calcPr*: XlsxCalcPr ## parsed `<calcPr>` attrs
+    hasCalcPr*: bool
     definedNames*: seq[XlsxDefinedName] ## workbook order
     sheets*: Table[string, XlsxSheet] ## parsed-sheet cache
     sstLoaded*: bool
