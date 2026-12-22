@@ -349,6 +349,23 @@ proc loadPackageGraph(f: XlsxFile) =
         break
       f.customPropsList.add entry
 
+proc loadCalcChain(f: XlsxFile) =
+  ## Parse `xl/calcChain.xml` tolerantly: malformed/absent chains
+  ## simply report absent (open-edit then drops + forces recalc).
+  var root: XmlNode = nil
+  try:
+    root = readXmlPart(f, "xl/calcChain.xml")
+  except XlsxError:
+    root = nil
+  if root == nil or localName(root.tag) != "calcChain":
+    return
+  f.hasCalcChain = true
+  for cn in childElemsL(root, "c"):
+    f.calcChain.add XlsxCalcChainEntry(
+      sheetId: intAttr(cn, "i", 0), `ref`: optAttr(cn, "r"),
+      l: boolAttr(cn, "l"), s: boolAttr(cn, "s"),
+      t: boolAttr(cn, "t"), a: boolAttr(cn, "a"))
+
 proc getDefinedNames*(f: XlsxFile): seq[XlsxDefinedName] =
   ## Defined names in workbook order. Worksheet scope wins over workbook
   ## scope when callers resolve collisions; that precedence is left to the

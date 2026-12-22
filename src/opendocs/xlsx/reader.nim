@@ -72,6 +72,7 @@ proc openXlsxBytes*(data: seq[byte],
   loadWorkbook(result)
   loadStyles(result)
   loadPackageGraph(result)
+  loadCalcChain(result)
 
 proc openXlsx*(path: string,
     opts: XlsxReadOpts = XlsxReadOpts()): XlsxFile =

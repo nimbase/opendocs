@@ -837,6 +837,17 @@ type
     lowColor*: XlsxColorSpec
     sparklines*: seq[XlsxSparkline]
 
+  XlsxCalcChainEntry* = object
+    ## One `calcChain/c` entry (excelize `xlsxCalcChainC` parity):
+    ## `i` matches workbook `sheetId` (excelize `deleteCalcChain`
+    ## keys on sheetID), `r` is the cell ref as written.
+    sheetId*: int
+    `ref`*: string
+    l*: bool
+    s*: bool
+    t*: bool
+    a*: bool
+
   XlsxSheet* = object
     name*: string
     sheetId*: int
@@ -971,6 +982,8 @@ type
     bookViews*: seq[XlsxBookView] ## parsed `<bookViews>` in file order
     calcPr*: XlsxCalcPr ## parsed `<calcPr>` attrs
     hasCalcPr*: bool
+    calcChain*: seq[XlsxCalcChainEntry] ## parsed calc chain entries
+    hasCalcChain*: bool
     conformance*: string ## workbook root `conformance` attr
     functionGroups*: seq[XlsxFunctionGroup] ## parsed function groups
     functionGroupsCount*: int ## stored builtInGroupCount attr

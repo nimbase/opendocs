@@ -16,7 +16,7 @@
 ## defined names), W3 styles (cellXfs dedupe, builtin + custom number
 ## formats, always-on minimal theme), and W4 open-edit
 ## (`openXlsxForEdit` hydrating files into the builder with `rawParts`
-## carry-through minus the calc chain). W3+ P0 adds gradient emit via
+## carry-through). W3+ P0 adds gradient emit via
 ## shading variants, named-style (`cellStyleXfs`/`cellStyles`) carry,
 ## and border/col/protection/formula-kind emit fidelity. W3+ P1 adds
 ## raw color specs, gradient authoring, dxfs/conditional formatting,
@@ -38,7 +38,8 @@
 ## insert/delete with structural reference rewriting. W4h adds
 ## threaded comments (reader, authoring, persons merge). W4i adds
 ## sparkline groups (reader, authoring, extLst merge). W4j adds
-## minimal pivot table authoring.
+## minimal pivot table authoring. W4k models the calc chain with
+## dirty-cell filtering.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -72,7 +73,8 @@
 ##   runs preserve (phonetic runs do not); shared formulas flatten to plain
 ##   formulas with per-cell cached values; array/dataTable formulas
 ##   keep type/ref on the anchor cell; chartsheets carry verbatim;
-##   `xl/calcChain.xml` is always dropped (hosts recompute on load).
+##   `xl/calcChain.xml` is modeled and filtered by edited cells
+##   (dropped with `fullCalcOnLoad` after structural edits).
 ## - Zip entry timestamps come from `opendocs/zip` (`now().utc()`), so
 ##   two saves of the same model differ byte-wise. Round-trip tests
 ##   compare through the reader, never byte-wise (same as the docx
@@ -343,6 +345,9 @@ type
     hasWorkbookProtection*: bool
     bookViews*: seq[XlsxBookView]
     calcPr*: XlsxCalcPr
+    calcChain*: seq[XlsxCalcChainEntry] ## carried chain (filtered at save)
+    calcChainDrop*: bool ## true = omit chain + force fullCalcOnLoad
+    dirtyCells*: Table[string, bool] ## "sheetId!Ref" edited via setters
     conformance*: string
     functionGroups*: seq[XlsxFunctionGroup]
     functionGroupsCount*: int
@@ -534,6 +539,7 @@ proc newXlsxDoc*(date1904 = false): XlsxDoc =
     customProps: initTable[string, string](),
     styleNumFmtIds: initTable[string, int](),
     packageRels: initTable[string, seq[XlsxRelEntry]](),
+    dirtyCells: initTable[string, bool](),
     rawParts: initTable[string, seq[byte]]())
   result.sheets.add XlsxWSheet(name: "Sheet1", sheetId: 1,
     cells: initTable[int, XlsxWCell](),
@@ -638,6 +644,8 @@ proc putCell(doc: var XlsxDoc, sheet, cellRef: string, cell: XlsxWCell) =
     raise newException(XlsxError,
       "cannot set cells on chartsheet: " & sheet)
   let (col, row) = splitCellRef(cellRef)
+  doc.dirtyCells[$doc.sheets[idx].sheetId & "!" &
+    joinCellName(col, row)] = true
   doc.sheets[idx].cells[cellKey(col, row)] = cell
 
 proc setCellStr*(doc: var XlsxDoc, sheet, cellRef, value: string) =
@@ -2174,6 +2182,8 @@ proc clearCell*(doc: var XlsxDoc, sheet, cellRef: string) =
     raise newException(XlsxError, "no such cell to clear: " & cellRef)
   if doc.sheets[si].cells[key].kind == wckString and doc.sstTotal > 0:
     dec doc.sstTotal
+  doc.dirtyCells[$doc.sheets[si].sheetId & "!" &
+    joinCellName(col, row)] = true
   doc.sheets[si].cells.del(key)
 
 proc removeMerge*(doc: var XlsxDoc, sheet, mergeRef: string) =
@@ -2606,6 +2616,7 @@ proc doShift(doc: var XlsxDoc, sheet: string, axisRow: bool,
   if atPos + count - 1 > maxPos:
     raise newException(XlsxError, "range exceeds sheet limits")
   let targetName = doc.sheets[idx].name
+  doc.calcChainDrop = true # structural edits invalidate chain refs
   let bandEnd = atPos + count - 1
   if not deleting:
     var maxExisting = 0
@@ -4946,6 +4957,24 @@ proc writePreservedWorkbook(e: var XlsxEmit, doc: XlsxDoc, slot: string) =
     if p.tag == slot:
       e.addRaw(p.xml)
 
+proc filteredCalcChain(doc: XlsxDoc): seq[XlsxCalcChainEntry] =
+  ## Carried chain minus entries for removed sheets and cells edited
+  ## through setters since open. Empty when the chain is dropped.
+  if doc.calcChainDrop: return @[]
+  var liveIds = initTable[int, bool]()
+  for s in doc.sheets:
+    liveIds[s.sheetId] = true
+  for e in doc.calcChain:
+    if not liveIds.hasKey(e.sheetId): continue
+    var refNorm = e.`ref`
+    try:
+      let (c, r) = splitCellRef(e.`ref`)
+      refNorm = joinCellName(c, r)
+    except XlsxError:
+      discard
+    if doc.dirtyCells.hasKey($e.sheetId & "!" & refNorm): continue
+    result.add e
+
 proc writeWorkbookXml(e: var XlsxEmit, doc: XlsxDoc) =
   e.decl()
   var rootAttrs = xlsxAttr("xmlns",
@@ -5126,7 +5155,8 @@ proc writeWorkbookXml(e: var XlsxEmit, doc: XlsxDoc) =
     cattrs.add xlsxAttr("calcId", $doc.calcPr.calcId)
   if doc.calcPr.calcMode != "":
     cattrs.add xlsxAttr("calcMode", doc.calcPr.calcMode)
-  if doc.calcPr.fullCalcOnLoad: cattrs.add xlsxAttr("fullCalcOnLoad", "1")
+  if doc.calcPr.fullCalcOnLoad or doc.calcChainDrop:
+    cattrs.add xlsxAttr("fullCalcOnLoad", "1")
   if doc.calcPr.refMode != "": cattrs.add xlsxAttr("refMode", doc.calcPr.refMode)
   if doc.calcPr.iterate: cattrs.add xlsxAttr("iterate", "1")
   if doc.calcPr.iterateCount != 0:
@@ -5366,6 +5396,11 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
       xlsxAttr("PartName", "/xl/sharedStrings.xml") &
       xlsxAttr("ContentType",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"))
+  if filteredCalcChain(doc).len > 0:
+    e.emptyTag("Override",
+      xlsxAttr("PartName", "/xl/calcChain.xml") &
+      xlsxAttr("ContentType",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"))
   e.emptyTag("Override",
     xlsxAttr("PartName", "/docProps/core.xml") &
     xlsxAttr("ContentType",
@@ -5412,6 +5447,8 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
   modeledParts["xl/theme/theme1.xml"] = true
   if doc.sst.len > 0:
     modeledParts["xl/sharedStrings.xml"] = true
+  if filteredCalcChain(doc).len > 0:
+    modeledParts["xl/calcChain.xml"] = true
   modeledParts["docProps/core.xml"] = true
   modeledParts["docProps/app.xml"] = true
   if doc.customProps.len > 0 or doc.customPropsTyped.len > 0:
@@ -5645,6 +5682,23 @@ proc buildParts(doc: var XlsxDoc, e: var XlsxEmit):
         "xl/worksheets/sheet" & $doc.sheets[si].sheetId & ".xml"),
         e.toBytes())
       e.clear()
+  let chain = filteredCalcChain(doc)
+  if chain.len > 0:
+    e.decl()
+    e.openTag("calcChain",
+      xlsxAttr("xmlns",
+        "http://schemas.openxmlformats.org/spreadsheetml/2006/main"))
+    for en in chain:
+      var attrs = xlsxAttr("r", en.`ref`)
+      if en.sheetId != 0: attrs.add xlsxAttr("i", $en.sheetId)
+      if en.l: attrs.add xlsxAttr("l", "1")
+      if en.s: attrs.add xlsxAttr("s", "1")
+      if en.t: attrs.add xlsxAttr("t", "1")
+      if en.a: attrs.add xlsxAttr("a", "1")
+      e.emptyTag("c", attrs)
+    e.closeTag("calcChain")
+    result.add ("xl/calcChain.xml", e.toBytes())
+    e.clear()
   var skipDrawingOwners = initTable[string, bool]()
   for s in doc.sheets:
     for t in s.tables:
@@ -5995,8 +6049,9 @@ proc openXlsxForEditBytes*(data: seq[byte],
   ## hyperlinks/defined names/docProps copy over; the source theme (when
   ## present) carries byte-exact so theme-indexed colors survive.
   ## Unmodeled parts carry as `rawParts` except `xl/calcChain.xml`,
-  ## which is always dropped (stale caches must never survive an edit;
-  ## hosts recompute on load). Chartsheets carry verbatim as flagged
+  ## which is modeled and filtered by edited cells at save (dropped
+  ## with `fullCalcOnLoad` after structural edits). Chartsheets carry
+  ## verbatim as flagged
   ## builder sheets (missing parts and other sheet kinds fail loudly).
   let f = openXlsxBytes(data, opts)
   try:
@@ -6007,6 +6062,7 @@ proc openXlsxForEditBytes*(data: seq[byte],
       customProps: initTable[string, string](),
       styleNumFmtIds: initTable[string, int](),
       packageRels: initTable[string, seq[XlsxRelEntry]](),
+    dirtyCells: initTable[string, bool](),
       rawParts: initTable[string, seq[byte]]())
     # Style tables verbatim (seed-compatible: file tables replace the
     # blank seeds wholesale, so indices align with hydrated cells).
@@ -6081,9 +6137,10 @@ proc openXlsxForEditBytes*(data: seq[byte],
     result.workbookProtection = f.workbookProtection
     result.bookViews = f.bookViews
     result.calcPr = if f.hasCalcPr: f.calcPr else: XlsxCalcPr(calcId: 122211)
-    # The calc chain never survives an edit boundary (dropped below),
-    # so force a full recalculation on load in the saved package.
-    result.calcPr.fullCalcOnLoad = true
+    result.calcChain = f.calcChain
+    # Without a parseable source chain, saves drop it and force a
+    # full recalculation on load (see writeWorkbookXml).
+    result.calcChainDrop = not f.hasCalcChain
     result.conformance = f.conformance
     result.functionGroups = f.functionGroups
     result.functionGroupsCount = f.functionGroupsCount

@@ -2252,6 +2252,56 @@ suite "xlsx writer W4j pivots":
     expect XlsxError:
       discard doc.removePivotTable("Sheet1", "PivotTable1")
 
+suite "xlsx writer W4k calcChain":
+  test "chain filters edited cells and drops on structural edits":
+    var w = newZipWriter()
+    w.addFile("_rels/.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""")
+    w.addFile("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/><sheet name="Second" sheetId="2" r:id="rId2"/></sheets><calcPr calcId="124519"/></workbook>""")
+    w.addFile("xl/_rels/workbook.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>""")
+    w.addFile("xl/worksheets/sheet1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>v1</t></is></c><c r="B1"><f>A1+1</f><v>2</v></c></row></sheetData></worksheet>""")
+    w.addFile("xl/worksheets/sheet2.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>w</t></is></c></row></sheetData></worksheet>""")
+    w.addFile("xl/calcChain.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="A1" i="1"/><c r="B1" i="1" l="1"/><c r="A1" i="2"/></calcChain>""")
+    let src = w.toBytes()
+    # Untouched round trip keeps every entry.
+    var ed1 = openXlsxForEditBytes(src)
+    let img1 = ed1.saveXlsxBytes()
+    let arch1 = openZipBytes(img1)
+    let chain1 = bytesToStr(arch1.readEntry("xl/calcChain.xml"))
+    check "r=\"A1\" i=\"1\"" in chain1
+    check "r=\"B1\" i=\"1\"" in chain1
+    check "r=\"A1\" i=\"2\"" in chain1
+    check "l=\"1\"" in chain1
+    check "calcChain+xml" in bytesToStr(arch1.readEntry("[Content_Types].xml"))
+    let f1 = openXlsxBytes(img1)
+    defer: f1.closeXlsx()
+    check f1.hasCalcChain
+    check f1.calcChain.len == 3
+    check f1.calcChain[1].l
+    f1.closeXlsx()
+    # Editing Sheet1!A1 filters only its entry.
+    var ed2 = openXlsxForEditBytes(src)
+    ed2.setCellInt("Sheet1", "A1", 99)
+    ed2.clearCell("Second", "A1")
+    let arch2 = openZipBytes(ed2.saveXlsxBytes())
+    let chain2 = bytesToStr(arch2.readEntry("xl/calcChain.xml"))
+    check "r=\"B1\" i=\"1\"" in chain2
+    check "r=\"A1\" i=\"1\"" notin chain2
+    check "r=\"A1\" i=\"2\"" notin chain2
+    # Structural edits drop the chain and force fullCalcOnLoad.
+    var ed3 = openXlsxForEditBytes(src)
+    ed3.insertRows("Sheet1", 1, 1)
+    let img3 = ed3.saveXlsxBytes()
+    let arch3 = openZipBytes(img3)
+    check arch3.findEntry("xl/calcChain.xml") < 0
+    check "fullCalcOnLoad=\"1\"" in bytesToStr(
+      arch3.readEntry("xl/workbook.xml"))
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

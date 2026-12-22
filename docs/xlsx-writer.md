@@ -132,7 +132,8 @@ hyperlinks incl. rels part, defined names with scopes).
   anchor cell with type/ref),
   style tables verbatim (indices stay aligned), merges/cols/row
   geometry/hyperlinks/defined names/docProps carried, source theme
-  carried byte-exact. `xl/calcChain.xml` always dropped (stale caches
+  carried byte-exact. `xl/calcChain.xml` is modeled and filtered by
+  edited cells (W4k; stale caches
   must not survive an edit); chartsheets carry verbatim (W4a); sheet
   `state` is modeled (W3+ P2a).
 
@@ -202,8 +203,8 @@ instead of dropping:
   `setRowHeight` now also records `customHeight`.
 - Workbook: `fileVersion`, full `workbookPr`, `workbookProtection`
   (public fields on `XlsxDoc`), modeled `bookViews` (including
-  `activeTab`), sheet `state` (`setSheetState`), and full `calcPr`.
-  Open-edit forces `fullCalcOnLoad` since the calc chain is dropped.
+  `activeTab`), sheet `state` (`setSheetState`), and full `calcPr`
+  (calc chain modeled in W4k; dropped chains force `fullCalcOnLoad`).
 - Helpers: `setActiveSheet(doc, sheet)`, `freezePanes(doc, sheet, "C3")`
   (replaces the first view pane/selections; `A1` fails loudly).
 
@@ -441,11 +442,21 @@ instead of dropping:
   content-type overrides. `removePivotTable` drops authored pivots
   by name. Carried pivots preserve verbatim (P2c/P2d).
 
-See `tests/t_xlsx_write.nim` (92/92: W1 cells, W2 extras, W3 styles,
+## W4k modeled calcChain
+
+- `xl/calcChain.xml` parses tolerantly into
+  `XlsxCalcChainEntry` records (sheetId-keyed, `l/s/t/a` flags kept).
+  Saves re-emit the chain minus entries for cells edited through
+  setters/`clearCell` (dirty tracking in `putCell`) and sheets that
+  no longer exist. Structural insert/delete drops the chain and
+  forces `fullCalcOnLoad`; unparseable/absent source chains behave
+  the same. Fresh builds emit no chain.
+
+See `tests/t_xlsx_write.nim` (93/93: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
 P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets,
 W4b array formulas, W4c tables, W4d pictures, W4e comments,
 W4f rich text, W4g insert/delete, W4h threaded comments,
-W4i sparklines, W4j pivots).
+W4i sparklines, W4j pivots, W4k calcChain).
