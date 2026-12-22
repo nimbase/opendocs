@@ -336,6 +336,7 @@ d.close()
 - [x] XLSX writer W3+ P2c (sheetProtection, autoFilter/sortState, drawing/table refs, preserved inner XML)
 - [x] XLSX writer W3+ P2d (workbook structs, package rels/content-types preservation, app/custom props)
 - [x] XLSX writer W3+ P3 (clear cell, remove merge/hyperlink, sheet remove/rename/reorder)
+- [x] XLSX writer W4a (chartsheet carry-through on open-edit)
 - [ ] PPTX read + write
 - [x] DOCX high-level builder API (compose documents without touching the model)
 - [x] DOCX accept/reject revisions API

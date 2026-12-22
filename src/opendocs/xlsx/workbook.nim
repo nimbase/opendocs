@@ -193,10 +193,12 @@ proc loadWorkbook(f: XlsxFile) =
     else: wbPath[0 .. wbDirEnd] & "_rels/" & wbPath[wbDirEnd + 1 .. ^1] &
       ".rels"
   var relTargets = initTable[string, string]()
+  var relTypes = initTable[string, string]()
   let relsNode = readXmlPart(f, relsPath)
   if relsNode != nil:
     for r in readRels(relsNode):
       relTargets[r.id] = joinPkgPath(wbPath, r.target)
+      relTypes[r.id] = r.relType
   for s in childElemsL(sheets, "sheet"):
     let name = optAttr(s, "name")
     if name == "": continue # unnamed sheet entries carry no data
@@ -207,7 +209,11 @@ proc loadWorkbook(f: XlsxFile) =
     if state != "": f.sheetStates[name] = state
     if rid != "" and relTargets.hasKey(rid):
       f.sheetParts[name] = relTargets[rid]
-    # else: chartsheet/dialogsheet or dangling ref; getters report it.
+    let rtype = if rid != "": relTypes.getOrDefault(rid) else: ""
+    f.sheetKinds[name] = if rtype.endsWith("/chartsheet"): "chartsheet"
+      elif rtype.endsWith("/worksheet") or rtype == "": "worksheet"
+      else: "other"
+    # else: dialogsheet/macrosheet or dangling ref; getters report it.
   f.conformance = optAttr(root, "conformance")
   let fgNode = firstChildL(root, "functionGroups")
   f.hasFunctionGroups = fgNode != nil

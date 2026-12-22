@@ -775,6 +775,7 @@ type
   XlsxSheet* = object
     name*: string
     sheetId*: int
+    kind*: string ## "worksheet" (parseSheet only parses worksheets)
     state*: string ## visible/hidden/veryHidden, "" = visible
     part*: string ## package path of the sheet XML
     parsed*: bool
@@ -894,6 +895,7 @@ type
     sheetParts*: Table[string, string] ## canonical name -> sheet part path
     sheetIds*: Table[string, int] ## canonical name -> sheetId
     sheetStates*: Table[string, string] ## canonical name -> sheet state
+    sheetKinds*: Table[string, string] ## name -> worksheet/chartsheet/other
     workbookPr*: XlsxWorkbookPr ## parsed `<workbookPr>` attrs
     hasWorkbookPr*: bool
     fileVersion*: XlsxFileVersion ## parsed `<fileVersion>` attrs

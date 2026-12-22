@@ -1354,6 +1354,52 @@ suite "xlsx writer W3+ P3 edit ops":
       doc.moveSheet("Nope", 0)
     doc.moveSheet("Third", 0) # no-op at current position
 
+suite "xlsx writer W4a chartsheets":
+  test "chartsheet carries through open-edit in workbook order":
+    let chartBytes = strToBytes("<chart-marker/>")
+    var w = newZipWriter()
+    w.addFile("_rels/.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""")
+    w.addFile("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView xWindow="0" yWindow="0" windowWidth="100" windowHeight="100" activeTab="1"/></bookViews><sheets><sheet name="Chart1" sheetId="2" r:id="rId1"/><sheet name="Sheet1" sheetId="1" r:id="rId2"/></sheets></workbook>""")
+    w.addFile("xl/_rels/workbook.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet2.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""")
+    w.addFile("xl/worksheets/sheet1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>data</t></is></c></row></sheetData></worksheet>""")
+    w.addFile("xl/chartsheets/sheet2.xml", chartBytes)
+    w.addFile("xl/styles.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>""")
+    var doc = openXlsxForEditBytes(w.toBytes())
+    check doc.sheets.len == 2
+    check doc.sheets[0].isChartSheet
+    check doc.sheets[0].name == "Chart1"
+    check doc.sheets[0].chartPart == "xl/chartsheets/sheet2.xml"
+    check not doc.sheets[1].isChartSheet
+    expect XlsxError:
+      doc.setCellStr("Chart1", "A1", "nope")
+    doc.setCellStr("Sheet1", "A1", "edited")
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    check arch.readEntry("xl/chartsheets/sheet2.xml") == chartBytes
+    check "/chartsheet" in bytesToStr(arch.readEntry("xl/_rels/workbook.xml.rels"))
+    check "chartsheets/sheet2.xml" in bytesToStr(
+      arch.readEntry("xl/_rels/workbook.xml.rels"))
+    let cts = bytesToStr(arch.readEntry("[Content_Types].xml"))
+    check "/xl/chartsheets/sheet2.xml" in cts
+    check "chartsheet+xml" in cts
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getSheetList() == @["Chart1", "Sheet1"]
+    check f.sheetKinds["Chart1"] == "chartsheet"
+    check f.sheetKinds["Sheet1"] == "worksheet"
+    check f.getCellValue("Sheet1", "A1") == "edited"
+    # Removing the chartsheet drops its sheet entry and rel.
+    var ed = openXlsxForEditBytes(img)
+    ed.removeSheet("Chart1")
+    let g = openXlsxBytes(ed.saveXlsxBytes())
+    defer: g.closeXlsx()
+    check g.getSheetList() == @["Sheet1"]
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

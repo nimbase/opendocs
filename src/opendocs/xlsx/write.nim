@@ -29,7 +29,7 @@
 ## remaining workbook structs and package-graph (rels/content-types)
 ## preservation with id-collision-safe merging. W3+ P3 adds edit
 ## operations (clearCell, removeMerge/Hyperlink, sheet remove/
-## rename/reorder).
+## rename/reorder). W4a adds chartsheet carry-through on open-edit.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -132,6 +132,8 @@ type
     name*: string
     sheetId*: int
     state*: string ## visible/hidden/veryHidden, "" = visible (omitted)
+    isChartSheet*: bool ## chartsheet carried verbatim (no cells)
+    chartPart*: string ## source chartsheet part path (carry path)
     cells*: Table[int, XlsxWCell]
     merges*: seq[XlsxMerge]
     cols*: seq[XlsxCol]
@@ -472,6 +474,9 @@ proc internString(doc: var XlsxDoc, value: string): int =
 
 proc putCell(doc: var XlsxDoc, sheet, cellRef: string, cell: XlsxWCell) =
   let idx = doc.sheetIndex(sheet)
+  if doc.sheets[idx].isChartSheet:
+    raise newException(XlsxError,
+      "cannot set cells on chartsheet: " & sheet)
   let (col, row) = splitCellRef(cellRef)
   doc.sheets[idx].cells[cellKey(col, row)] = cell
 
@@ -1308,7 +1313,8 @@ proc removeSheet*(doc: var XlsxDoc, sheet: string) =
     if dn.scope.cmpIgnoreCase(removed.name) != 0:
       names.add dn
   doc.definedNames = names
-  doc.packageRels.del("xl/worksheets/sheet" & $removed.sheetId & ".xml")
+  doc.packageRels.del(if removed.isChartSheet: removed.chartPart
+    else: "xl/worksheets/sheet" & $removed.sheetId & ".xml")
   if hasActive:
     doc.bookViews[0].activeTab = if activeName == removed.name: 0
       else: doc.sheetIdx[activeName.toLowerAscii()]
@@ -2491,6 +2497,17 @@ proc allocRelId(used: var Table[string, bool], counter: var int): string =
       used[id] = true
       return id
 
+proc chartRelTarget(s: XlsxWSheet): string =
+  ## Workbook-relative chartsheet target (`chartsheets/sheetN.xml`).
+  if s.chartPart.startsWith("xl/"): s.chartPart[3 .. ^1]
+  elif s.chartPart != "": s.chartPart
+  else: "chartsheets/sheet" & $s.sheetId & ".xml"
+
+proc chartFullPath(s: XlsxWSheet): string =
+  ## Package-absolute chartsheet part path.
+  if s.chartPart != "": s.chartPart
+  else: "xl/chartsheets/sheet" & $s.sheetId & ".xml"
+
 proc workbookRelPlan(doc: XlsxDoc): tuple[sheetIds: seq[string],
     entries: seq[XlsxRelEntry]] =
   ## Generated workbook relationships plus surviving carried ones.
@@ -2502,8 +2519,9 @@ proc workbookRelPlan(doc: XlsxDoc): tuple[sheetIds: seq[string],
   let carriedAll = doc.packageRels.getOrDefault("xl/workbook.xml")
   var sheetTargets = initTable[string, bool]()
   for s in doc.sheets:
-    sheetTargets[joinPkgPath("xl/workbook.xml",
-      "worksheets/sheet" & $s.sheetId & ".xml")] = true
+    let genTarget = if s.isChartSheet: chartRelTarget(s)
+      else: "worksheets/sheet" & $s.sheetId & ".xml"
+    sheetTargets[joinPkgPath("xl/workbook.xml", genTarget)] = true
   var kept: seq[XlsxRelEntry] = @[]
   for entry in carriedAll:
     if entry.relType.endsWith("/worksheet") and
@@ -2521,9 +2539,13 @@ proc workbookRelPlan(doc: XlsxDoc): tuple[sheetIds: seq[string],
   for s in doc.sheets:
     let id = allocRelId(used, counter)
     result.sheetIds.add id
-    result.entries.add XlsxRelEntry(id: id,
-      target: "worksheets/sheet" & $s.sheetId & ".xml",
-      relType: relNs & "/worksheet")
+    if s.isChartSheet:
+      result.entries.add XlsxRelEntry(id: id,
+        target: chartRelTarget(s), relType: relNs & "/chartsheet")
+    else:
+      result.entries.add XlsxRelEntry(id: id,
+        target: "worksheets/sheet" & $s.sheetId & ".xml",
+        relType: relNs & "/worksheet")
   result.entries.add XlsxRelEntry(id: allocRelId(used, counter),
     target: "styles.xml", relType: relNs & "/styles")
   result.entries.add XlsxRelEntry(id: allocRelId(used, counter),
@@ -2860,10 +2882,16 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
     xlsxAttr("ContentType",
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"))
   for s in doc.sheets:
-    e.emptyTag("Override",
-      xlsxAttr("PartName", "/xl/worksheets/sheet" & $s.sheetId & ".xml") &
-      xlsxAttr("ContentType",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"))
+    if s.isChartSheet:
+      e.emptyTag("Override",
+        xlsxAttr("PartName", "/" & chartFullPath(s)) &
+        xlsxAttr("ContentType",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml"))
+    else:
+      e.emptyTag("Override",
+        xlsxAttr("PartName", "/xl/worksheets/sheet" & $s.sheetId & ".xml") &
+        xlsxAttr("ContentType",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"))
   e.emptyTag("Override",
     xlsxAttr("PartName", "/xl/styles.xml") &
     xlsxAttr("ContentType",
@@ -2893,7 +2921,10 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
   var modeledParts = initTable[string, bool]()
   modeledParts["xl/workbook.xml"] = true
   for s in doc.sheets:
-    modeledParts["xl/worksheets/sheet" & $s.sheetId & ".xml"] = true
+    if s.isChartSheet:
+      modeledParts[chartFullPath(s)] = true
+    else:
+      modeledParts["xl/worksheets/sheet" & $s.sheetId & ".xml"] = true
   modeledParts["xl/styles.xml"] = true
   modeledParts["xl/theme/theme1.xml"] = true
   if doc.sst.len > 0:
@@ -2918,6 +2949,7 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
   for name in doc.rawParts.keys:
     if name == "[Content_Types].xml" or name == "_rels/.rels": continue
     if carriedEmitted.hasKey(name): continue
+    if modeledParts.hasKey(name): continue
     if name.endsWith(".rels"): continue
     if name == "xl/workbook.xml" or name == "xl/styles.xml" or
         name == "xl/sharedStrings.xml" or name == "docProps/core.xml" or
@@ -3105,6 +3137,14 @@ proc buildParts(doc: var XlsxDoc, e: var XlsxEmit):
     result.add ("xl/sharedStrings.xml", e.toBytes())
     e.clear()
   for si in 0 ..< doc.sheets.len:
+    if doc.sheets[si].isChartSheet:
+      let cs = doc.sheets[si]
+      if cs.cells.len > 0 or cs.merges.len > 0 or cs.cols.len > 0 or
+          cs.hyperlinks.len > 0 or cs.conditionalFormats.len > 0 or
+          cs.dataValidations.len > 0:
+        raise newException(XlsxError,
+          "chartsheet carries no worksheet content: " & cs.name)
+      continue # part rides verbatim via rawParts
     e.writeSheetXml(doc, si)
     result.add ("xl/worksheets/sheet" & $doc.sheets[si].sheetId & ".xml",
       e.toBytes())
@@ -3472,7 +3512,8 @@ proc openXlsxForEditBytes*(data: seq[byte],
     let srcWbPath = workbookPath(f)
     var sheetPartRename = initTable[string, string]()
     for sname in f.sheetOrder:
-      if f.sheetParts.hasKey(sname):
+      if f.sheetParts.hasKey(sname) and
+          f.sheetKinds.getOrDefault(sname, "worksheet") == "worksheet":
         sheetPartRename[f.sheetParts[sname]] =
           "xl/worksheets/sheet" & $f.sheetIds.getOrDefault(sname) & ".xml"
     for owner, entries in f.rels:
@@ -3484,9 +3525,27 @@ proc openXlsxForEditBytes*(data: seq[byte],
       result.packageRels[key] = entries
     # Sheets (workbook order, ids preserved).
     for name in f.sheetOrder:
-      if not f.sheetParts.hasKey(name):
+      let kind = f.sheetKinds.getOrDefault(name, "worksheet")
+      if kind == "chartsheet":
+        let cpart = f.sheetParts.getOrDefault(name)
+        if cpart == "" or not f.hasPart(cpart):
+          raise newException(XlsxError,
+            "cannot edit chartsheet with missing part: " & name)
+        result.sheets.add XlsxWSheet(name: name,
+          sheetId: f.sheetIds.getOrDefault(name),
+          state: f.sheetStates.getOrDefault(name),
+          isChartSheet: true, chartPart: cpart,
+          cells: initTable[int, XlsxWCell](),
+          rowHeights: initTable[int, float](),
+          rowHidden: initTable[int, bool](),
+          rowStyleIdxs: initTable[int, int](),
+          rowCustomFormat: initTable[int, bool](),
+          rowProps: initTable[int, XlsxRowProps]())
+        result.sheetIdx[name.toLowerAscii()] = result.sheets.high
+        continue
+      if kind != "worksheet" or not f.sheetParts.hasKey(name):
         raise newException(XlsxError,
-          "cannot edit chartsheet or dangling sheet: " & name)
+          "cannot edit dangling or unsupported sheet: " & name)
       result.sheets.add XlsxWSheet(name: name,
         sheetId: f.sheetIds.getOrDefault(name),
         state: f.sheetStates.getOrDefault(name),
@@ -3498,6 +3557,8 @@ proc openXlsxForEditBytes*(data: seq[byte],
         rowProps: initTable[int, XlsxRowProps]())
       result.sheetIdx[name.toLowerAscii()] = result.sheets.high
     for name in f.sheetOrder:
+      if result.sheets[result.sheetIdx[name.toLowerAscii()]].isChartSheet:
+        continue # chartsheet parts carry verbatim via rawParts
       let s = f.getSheet(name)
       for r in s.rows:
         if r.height != -1.0:
@@ -3624,6 +3685,10 @@ proc openXlsxForEditBytes*(data: seq[byte],
     modeled["docProps/app.xml"] = true
     modeled["docProps/custom.xml"] = true
     for sname in f.sheetOrder:
+      # Chartsheet parts are not modeled: they carry verbatim via
+      # rawParts (and their rels via packageRels regeneration).
+      if f.sheetKinds.getOrDefault(sname, "worksheet") != "worksheet":
+        continue
       modeled[f.sheetParts[sname]] = true
       modeled[sheetRelsPath(f.sheetParts[sname])] = true
     for e in f.archive.entries:

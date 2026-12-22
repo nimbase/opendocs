@@ -354,6 +354,7 @@ proc parseSheet(f: XlsxFile, name: string): XlsxSheet =
     raise newException(XlsxError,
       part & " root is <" & root.tag & ">, want <worksheet>")
   result = XlsxSheet(name: name, sheetId: f.sheetIds.getOrDefault(name),
+    kind: "worksheet",
     state: f.sheetStates.getOrDefault(name), part: part, parsed: true)
   let dim = firstChildL(root, "dimension")
   if dim != nil: result.dimension = optAttr(dim, "ref")

@@ -285,8 +285,23 @@ instead of dropping:
 - `moveSheet(doc, sheet, newIndex)` reorders workbook sheets;
   `activeTab` follows the active sheet.
 
-See `tests/t_xlsx_write.nim` (66/66: W1 cells, W2 extras, W3 styles,
+## W4a chartsheets
+
+- Chartsheets carry through open-edit verbatim: the builder sheet
+  carries `isChartSheet`/`chartPart`, the part rides in `rawParts`,
+  workbook rels regenerate as `/chartsheet`, and content types emit
+  the chartsheet override. Workbook order (charts before worksheets
+  included) and sheet state/activeTab behave as for worksheets.
+- Setting cells on a chartsheet fails loudly; worksheet content
+  smuggled onto one fails at save. A chartsheet whose part is missing
+  from the package still fails loudly at open. Dialog/macrosheets
+  (kind `other`) still fail loudly. Chart authoring itself is out of
+  scope; chart parts are carried, not generated.
+- Reader: `sheetKinds` maps sheet names to
+  `worksheet`/`chartsheet`/`other` from workbook rel types.
+
+See `tests/t_xlsx_write.nim` (67/67: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
-P2c sheet extras, P2d package graph, P3 edit ops).
+P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets).
