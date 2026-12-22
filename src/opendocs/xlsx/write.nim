@@ -31,7 +31,8 @@
 ## operations (clearCell, removeMerge/Hyperlink, sheet remove/
 ## rename/reorder). W4a adds chartsheet carry-through on open-edit.
 ## W4b adds array/dataTable formula preservation and authoring.
-## W4c adds table (ListObject) authoring.
+## W4c adds table (ListObject) authoring. W4d adds picture authoring
+## with carried-drawing merge.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -131,6 +132,29 @@ type
     thickBot*: bool
     ph*: bool
 
+  XlsxPicture* = object
+    ## Picture authoring input (excelize `AddPictureFromBytes` parity,
+    ## anchored one-cell style). `ext` "" sniffs png/jpeg/gif/bmp
+    ## magic; `jpg` normalizes to `jpeg`, `tif` to `tiff`.
+    ## `widthEmu`/`heightEmu` 0 derive from pixel dimensions at
+    ## 9525 EMU/px; formats without a sniffer (svg/emf/...) require
+    ## explicit EMU size. Offsets are EMU from the anchor cell corner.
+    bytes*: seq[byte]
+    ext*: string
+    cell*: string ## anchor top-left cell ref
+    widthEmu*: int64
+    heightEmu*: int64
+    offsetXEmu*: int64
+    offsetYEmu*: int64
+    name*: string ## cNvPr name, "" = image<N>.<ext>
+    mediaNum*: int ## assigned in addPicture
+
+  XlsxMediaPart* = object
+    ## One authored media part (`xl/media/image<N>.<ext>`).
+    num*: int
+    ext*: string ## normalized, no dot
+    bytes*: seq[byte]
+
   XlsxTableColumn* = object
     ## One table column name (authoring input; ids assign in order).
     name*: string
@@ -213,6 +237,7 @@ type
     tableParts*: seq[string] ## `<tableParts>` r:ids
     hasTableParts*: bool
     tables*: seq[XlsxTable] ## authored tables (generated parts)
+    pictures*: seq[XlsxPicture] ## authored pictures (generated drawing)
     preserved*: seq[XlsxPreservedElement] ## inner-XML carry slots
 
   XlsxWriteOpts* = object
@@ -275,6 +300,7 @@ type
     appProps*: XlsxAppProps
     hasAppProps*: bool
     customPropsTyped*: seq[XlsxCustomProp]
+    authoredMedia*: seq[XlsxMediaPart] ## picture media parts
     appCompany*: string
     customProps*: Table[string, string]
     definedNames*: seq[XlsxDefinedName]
@@ -1106,6 +1132,201 @@ proc addTable*(doc: var XlsxDoc, sheet: string, table: XlsxTable): int =
           "duplicate table column name: " & c.name)
   doc.sheets[idx].tables.add stored
   partNum
+
+# ------------------------------------------------------- W4d: pictures
+
+proc sniffImageExt(data: seq[byte]): string =
+  ## Magic-byte extension sniff (png/jpeg/gif/bmp), "" when unknown.
+  if data.len >= 8 and data[0] == 0x89'u8 and data[1] == 'P'.byte and
+      data[2] == 'N'.byte and data[3] == 'G'.byte:
+    return "png"
+  if data.len >= 3 and data[0] == 0xFF'u8 and data[1] == 0xD8'u8 and
+      data[2] == 0xFF'u8:
+    return "jpeg"
+  if data.len >= 4 and data[0] == 'G'.byte and data[1] == 'I'.byte and
+      data[2] == 'F'.byte and data[3] == '8'.byte:
+    return "gif"
+  if data.len >= 2 and data[0] == 'B'.byte and data[1] == 'M'.byte:
+    return "bmp"
+  ""
+
+proc sniffImageSize(data: seq[byte]): tuple[ok: bool, w, h: int] =
+  ## Pixel dimensions from png/gif/bmp/jpeg headers; not ok otherwise.
+  let ext = sniffImageExt(data)
+  case ext
+  of "png":
+    if data.len < 24: return (false, 0, 0)
+    let w = (int(data[16]) shl 24) or (int(data[17]) shl 16) or
+      (int(data[18]) shl 8) or int(data[19])
+    let h = (int(data[20]) shl 24) or (int(data[21]) shl 16) or
+      (int(data[22]) shl 8) or int(data[23])
+    (w > 0 and h > 0, w, h)
+  of "gif":
+    if data.len < 10: return (false, 0, 0)
+    let w = int(data[6]) or (int(data[7]) shl 8)
+    let h = int(data[8]) or (int(data[9]) shl 8)
+    (w > 0 and h > 0, w, h)
+  of "bmp":
+    if data.len < 26: return (false, 0, 0)
+    let w = int(data[18]) or (int(data[19]) shl 8) or
+      (int(data[20]) shl 16) or (int(data[21]) shl 24)
+    var h = int(data[22]) or (int(data[23]) shl 8) or
+      (int(data[24]) shl 16) or (int(data[25]) shl 24)
+    if h < 0: h = -h
+    (w > 0 and h > 0, w, h)
+  of "jpeg":
+    var pos = 2
+    while pos + 9 < data.len:
+      if data[pos] != 0xFF'u8:
+        inc pos
+        continue
+      let marker = data[pos + 1]
+      if marker in {0xD8'u8, 0xD9'u8, 0x01'u8} or
+          (marker >= 0xD0'u8 and marker <= 0xD7'u8):
+        pos += 2
+        continue
+      let segLen = (int(data[pos + 2]) shl 8) or int(data[pos + 3])
+      if segLen < 2: return (false, 0, 0)
+      if marker in {0xC0'u8, 0xC1'u8, 0xC2'u8}:
+        let h = (int(data[pos + 5]) shl 8) or int(data[pos + 6])
+        let w = (int(data[pos + 7]) shl 8) or int(data[pos + 8])
+        return (w > 0 and h > 0, w, h)
+      pos += 2 + segLen
+    (false, 0, 0)
+  else:
+    (false, 0, 0)
+
+proc normalizePicExt(ext: string, data: seq[byte]): string =
+  ## Excelize `supportedImageTypes` parity (jpg->jpeg, tif->tiff).
+  var cand = if ext != "": ext else: sniffImageExt(data)
+  if cand.startsWith("."): cand = cand[1 .. ^1]
+  cand = cand.toLowerAscii()
+  if cand == "jpg": cand = "jpeg"
+  elif cand == "tif": cand = "tiff"
+  const supported = ["bmp", "emf", "emz", "gif", "ico", "jpeg", "png",
+    "svg", "tiff", "wmf", "wmz"]
+  if cand notin supported:
+    raise newException(XlsxError,
+      "unsupported picture extension: " & cand)
+  cand
+
+proc picContentType(ext: string): string =
+  ## Content type for a normalized media extension.
+  case ext
+  of "png": "image/png"
+  of "jpeg": "image/jpeg"
+  of "gif": "image/gif"
+  of "bmp": "image/bmp"
+  of "tiff": "image/tiff"
+  of "svg": "image/svg+xml"
+  of "emf": "image/x-emf"
+  of "wmf": "image/x-wmf"
+  of "ico": "image/vnd.microsoft.icon"
+  else: "application/octet-stream"
+
+proc partNumAfter(path, marker: string): int =
+  ## Trailing integer after the last marker occurrence, 0 when none.
+  let at = path.rfind(marker)
+  if at < 0: return 0
+  var digits = ""
+  var i = at + marker.len
+  while i < path.len and path[i] in {'0' .. '9'}:
+    digits.add path[i]
+    inc i
+  if digits == "": return 0
+  try: parseInt(digits)
+  except ValueError: 0
+
+proc nextMediaNum(doc: XlsxDoc): int =
+  var maxN = 0
+  for m in doc.authoredMedia:
+    maxN = max(maxN, m.num)
+  for name in doc.rawParts.keys:
+    if name.startsWith("xl/media/image"):
+      maxN = max(maxN, partNumAfter(name, "image"))
+  for owner, entries in doc.packageRels:
+    discard owner
+    for e in entries:
+      if e.relType.endsWith("/image"):
+        maxN = max(maxN, partNumAfter(e.target, "image"))
+  maxN + 1
+
+proc carriedDrawingPath(doc: XlsxDoc,
+    s: XlsxWSheet): tuple[found: bool, path: string] =
+  ## Resolve a carried sheet drawing part via package rels; found
+  ## only when the part itself rides in rawParts ( mergeable).
+  if s.drawingRid == "": return (false, "")
+  let owner = "xl/worksheets/sheet" & $s.sheetId & ".xml"
+  for e in doc.packageRels.getOrDefault(owner):
+    if e.id == s.drawingRid:
+      let path = joinPkgPath(owner, e.target)
+      return (doc.rawParts.hasKey(path), path)
+  (false, "")
+
+proc addPicture*(doc: var XlsxDoc, sheet: string,
+    pic: XlsxPicture): int =
+  ## Author a picture anchored at a cell (excelize
+  ## `AddPictureFromBytes` parity). Identical bytes+ext dedupe to one
+  ## media part. Returns the assigned media number. Unsupported
+  ## extensions, bad anchor cells, negative EMU values, and pictures
+  ## on chartsheets fail loudly.
+  let idx = doc.sheetIndex(sheet)
+  if doc.sheets[idx].isChartSheet:
+    raise newException(XlsxError, "cannot add a picture to a chartsheet")
+  if pic.bytes.len == 0:
+    raise newException(XlsxError, "picture bytes are empty")
+  let ext = normalizePicExt(pic.ext, pic.bytes)
+  let (col, row) = splitCellRef(pic.cell)
+  discard (col, row)
+  if pic.widthEmu < 0 or pic.heightEmu < 0 or pic.offsetXEmu < 0 or
+      pic.offsetYEmu < 0:
+    raise newException(XlsxError, "picture EMU values must not be negative")
+  var stored = pic
+  stored.ext = ext
+  if stored.widthEmu == 0 or stored.heightEmu == 0:
+    let (ok, w, h) = sniffImageSize(pic.bytes)
+    if not ok:
+      raise newException(XlsxError,
+        "cannot determine picture size; set widthEmu/heightEmu")
+    if stored.widthEmu == 0: stored.widthEmu = int64(w) * 9525
+    if stored.heightEmu == 0: stored.heightEmu = int64(h) * 9525
+  if doc.sheets[idx].drawingRid != "":
+    let (found, _) = carriedDrawingPath(doc, doc.sheets[idx])
+    if not found:
+      raise newException(XlsxError,
+        "cannot add picture: carried drawing part not found for sheet")
+  var mediaNum = 0
+  for m in doc.authoredMedia:
+    if m.ext == ext and m.bytes == pic.bytes:
+      mediaNum = m.num
+      break
+  if mediaNum == 0:
+    mediaNum = doc.nextMediaNum()
+    doc.authoredMedia.add XlsxMediaPart(num: mediaNum, ext: ext,
+      bytes: pic.bytes)
+  stored.mediaNum = mediaNum
+  if stored.name == "":
+    stored.name = "image" & $mediaNum & "." & ext
+  doc.sheets[idx].pictures.add stored
+  mediaNum
+
+proc addPictureFromFile*(doc: var XlsxDoc, sheet, cell, path: string,
+    ext = ""): int =
+  ## File-backed `addPicture` (excelize `AddPicture` parity). The
+  ## extension derives from the file name when `ext` is empty.
+  var fh: File
+  if not open(fh, path, fmRead):
+    raise newException(XlsxError, "cannot open picture file: " & path)
+  defer: close(fh)
+  let size = getFileSize(fh).int
+  var data = newSeq[byte](size)
+  if size > 0 and readBytes(fh, data, 0, size) != size:
+    raise newException(XlsxError, "short read: " & path)
+  var useExt = ext
+  if useExt == "":
+    let dot = path.rfind('.')
+    if dot >= 0: useExt = path[dot + 1 .. ^1]
+  doc.addPicture(sheet, XlsxPicture(bytes: data, ext: useExt, cell: cell))
 
 # ------------------------------------------------------- W3: styles
 
@@ -1979,6 +2200,180 @@ proc writeTableXml(e: var XlsxEmit, t: XlsxTable) =
   e.emptyTag("tableStyleInfo", sattrs)
   e.closeTag("table")
 
+proc xel(tag: string, children: seq[XmlNode] = @[],
+    attrs = initOrderedTable[string, string]()): XmlNode =
+  XmlNode(kind: xnElement, tag: tag, attrs: attrs, children: children)
+
+proc xelText(tag, text: string): XmlNode =
+  XmlNode(kind: xnElement, tag: tag,
+    children: @[XmlNode(kind: xnText, text: text)])
+
+proc xattrsOf(pairs: openArray[tuple[k, v: string]]): OrderedTable[string, string] =
+  result = initOrderedTable[string, string]()
+  for (k, v) in pairs:
+    result[k] = v
+
+proc drawingNums(doc: XlsxDoc): Table[string, int] =
+  ## Fresh drawing part numbers per sheet name (only sheets whose
+  ## pictures need a new drawing part), skipping carried numbers.
+  var used = initTable[int, bool]()
+  for name in doc.rawParts.keys:
+    if name.startsWith("xl/drawings/drawing"):
+      let n = partNumAfter(name, "drawing")
+      if n > 0: used[n] = true
+  for owner, entries in doc.packageRels:
+    discard owner
+    for e in entries:
+      if e.relType.endsWith("/drawing"):
+        let n = partNumAfter(e.target, "drawing")
+        if n > 0: used[n] = true
+  var counter = 1
+  for s in doc.sheets:
+    if s.pictures.len == 0 or s.isChartSheet: continue
+    let (found, _) = carriedDrawingPath(doc, s)
+    if found: continue
+    while used.hasKey(counter): inc counter
+    result[s.name] = counter
+    used[counter] = true
+    inc counter
+
+proc sheetDrawingRelId(doc: XlsxDoc, s: XlsxWSheet): string =
+  ## Generated sheet->drawing rel id (`rIdD<n>` skipping kept,
+  ## hyperlink, and table ids), shared by sheet XML and sheet rels.
+  var used = initTable[string, bool]()
+  for e in sheetKeptRels(doc, s):
+    used[e.id] = true
+  for id in sheetHyperlinkIds(doc, s):
+    used[id] = true
+  for id in tableRelIds(doc, s):
+    used[id] = true
+  var counter = 1
+  while true:
+    let id = "rIdD" & $counter
+    inc counter
+    if not used.hasKey(id): return id
+
+proc pictureAnchorNode(pic: XlsxPicture, relId: string,
+    cnvId: int): XmlNode =
+  ## One `xdr:oneCellAnchor` for an authored picture.
+  let (col, row) = splitCellRef(pic.cell)
+  let fromNode = xel("xdr:from", @[
+    xelText("xdr:col", $(col - 1)),
+    xelText("xdr:colOff", $pic.offsetXEmu),
+    xelText("xdr:row", $(row - 1)),
+    xelText("xdr:rowOff", $pic.offsetYEmu)])
+  let picNode = xel("pic:pic", @[
+    xel("pic:nvPicPr", @[
+      xel("pic:cNvPr", @[], xattrsOf(@[
+        ("id", $cnvId), ("name", pic.name)])),
+      xel("pic:cNvPicPr")]),
+    xel("pic:blipFill", @[
+      xel("a:blip", @[], xattrsOf(@[("r:embed", relId)])),
+      xel("a:stretch", @[xel("a:fillRect")])]),
+    xel("pic:spPr", @[
+      xel("a:xfrm", @[
+        xel("a:off", @[], xattrsOf(@[("x", "0"), ("y", "0")])),
+        xel("a:ext", @[], xattrsOf(@[
+          ("cx", $pic.widthEmu), ("cy", $pic.heightEmu)]))]),
+      xel("a:prstGeom", @[xel("a:avLst")],
+        xattrsOf(@[("prst", "rect")]))]),
+    ], xattrsOf(@[
+      ("xmlns:pic",
+        "http://schemas.openxmlformats.org/drawingml/2006/picture")]))
+  let graphicNode = xel("xdr:graphic", @[
+    xel("a:graphicData", @[picNode], xattrsOf(@[
+      ("uri", "http://schemas.openxmlformats.org/drawingml/2006/picture")]))])
+  let extNode = xel("xdr:ext", @[], xattrsOf(@[
+    ("cx", $pic.widthEmu), ("cy", $pic.heightEmu)]))
+  xel("xdr:oneCellAnchor", @[fromNode, graphicNode, extNode])
+
+proc maxCnvId(n: XmlNode): int =
+  ## Largest `pic:cNvPr/@id` in a drawing tree, 0 when none.
+  if n == nil or n.kind != xnElement: return 0
+  if localName(n.tag) == "cNvPr":
+    let raw = n.getAttr("id")
+    if raw != "":
+      try: result = max(result, parseInt(raw))
+      except ValueError: discard
+  for c in n.children:
+    result = max(result, maxCnvId(c))
+
+proc drawingBytesOf(s: string): seq[byte] =
+  result = newSeq[byte](s.len)
+  if s.len > 0:
+    copyMem(addr result[0], unsafeAddr s[0], s.len)
+
+proc buildDrawingPart(doc: XlsxDoc, s: XlsxWSheet): tuple[
+    path: string, data: seq[byte], rels: seq[XlsxRelEntry],
+    merged: bool] =
+  ## Drawing part bytes plus its rel entries for one sheet's authored
+  ## pictures: fresh part, or anchors appended to the carried drawing
+  ## (rels merged, existing entries verbatim).
+  const relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  const xmlDecl = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+  var mediaOrder: seq[int] = @[]
+  var mediaSeen = initTable[int, bool]()
+  for p in s.pictures:
+    if not mediaSeen.hasKey(p.mediaNum):
+      mediaSeen[p.mediaNum] = true
+      mediaOrder.add p.mediaNum
+  proc mediaExt(num: int): string =
+    for m in doc.authoredMedia:
+      if m.num == num: return m.ext
+    for p in s.pictures:
+      if p.mediaNum == num: return p.ext
+    "png"
+  let (found, mpath) = carriedDrawingPath(doc, s)
+  if found:
+    let root = parsePartXml(doc.rawParts[mpath], mpath)
+    if root == nil or root.kind != xnElement:
+      raise newException(XlsxError, "bad drawing part: " & mpath)
+    let carried = doc.packageRels.getOrDefault(mpath)
+    var used = initTable[string, bool]()
+    for e in carried:
+      used[e.id] = true
+    var relByMedia = initTable[int, string]()
+    var counter = 1
+    for num in mediaOrder:
+      while true:
+        let id = "rId" & $counter
+        inc counter
+        if not used.hasKey(id):
+          used[id] = true
+          relByMedia[num] = id
+          break
+    let baseId = maxCnvId(root)
+    for i, p in s.pictures:
+      root.children.add pictureAnchorNode(p, relByMedia[p.mediaNum],
+        baseId + i + 1)
+    result.path = mpath
+    result.data = drawingBytesOf(xmlDecl & toXml(root))
+    result.rels = carried
+    for num in mediaOrder:
+      result.rels.add XlsxRelEntry(id: relByMedia[num],
+        target: "../media/image" & $num & "." & mediaExt(num),
+        relType: relNs & "/image")
+    result.merged = true
+    return
+  let num = drawingNums(doc).getOrDefault(s.name, 1)
+  result.path = "xl/drawings/drawing" & $num & ".xml"
+  var relByMedia = initTable[int, string]()
+  for i, mn in mediaOrder:
+    relByMedia[mn] = "rId" & $(i + 1)
+  var anchors: seq[XmlNode] = @[]
+  for i, p in s.pictures:
+    anchors.add pictureAnchorNode(p, relByMedia[p.mediaNum], i + 1)
+  let root = xel("xdr:wsDr", anchors, xattrsOf(@[
+    ("xmlns:xdr",
+      "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"),
+    ("xmlns:a", "http://schemas.openxmlformats.org/drawingml/2006/main")]))
+  result.data = drawingBytesOf(xmlDecl & toXml(root))
+  for mn in mediaOrder:
+    result.rels.add XlsxRelEntry(id: relByMedia[mn],
+      target: "../media/image" & $mn & "." & mediaExt(mn),
+      relType: relNs & "/image")
+  result.merged = false
+
 proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   let s = doc.sheets[si]
   e.decl()
@@ -2339,8 +2734,12 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
         e.emptyTag("ignoredError", eattrs)
       e.closeTag("ignoredErrors")
   e.writePreserved(s, "smartTags")
-  if s.drawingRid != "":
-    e.emptyTag("drawing", xlsxAttr("r:id", s.drawingRid))
+  let drawRid = if s.pictures.len > 0:
+      let (dfound, _) = carriedDrawingPath(doc, s)
+      if dfound: s.drawingRid else: sheetDrawingRelId(doc, s)
+    else: s.drawingRid
+  if drawRid != "":
+    e.emptyTag("drawing", xlsxAttr("r:id", drawRid))
   if s.legacyDrawingRid != "":
     e.emptyTag("legacyDrawing", xlsxAttr("r:id", s.legacyDrawingRid))
   if s.legacyDrawingHfRid != "":
@@ -2377,7 +2776,8 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
   for h in s.hyperlinks:
     if h.target != "": ext.add h
   let kept = sheetKeptRels(doc, s)
-  if ext.len == 0 and kept.len == 0 and s.tables.len == 0: return false
+  if ext.len == 0 and kept.len == 0 and s.tables.len == 0 and
+      s.pictures.len == 0: return false
   e.decl()
   e.openTag("Relationships",
     xlsxAttr("xmlns",
@@ -2397,6 +2797,14 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
       xlsxAttr("Id", tIds[i]) &
       xlsxAttr("Type", relNs & "/table") &
       xlsxAttr("Target", "../tables/table" & $t.partNum & ".xml"))
+  if s.pictures.len > 0:
+    let (dfound, _) = carriedDrawingPath(doc, s)
+    if not dfound:
+      let dnum = drawingNums(doc).getOrDefault(s.name, 1)
+      e.emptyTag("Relationship",
+        xlsxAttr("Id", sheetDrawingRelId(doc, s)) &
+        xlsxAttr("Type", relNs & "/drawing") &
+        xlsxAttr("Target", "../drawings/drawing" & $dnum & ".xml"))
   for entry in kept:
     var attrs = xlsxAttr("Id", entry.id) &
       xlsxAttr("Type", entry.relType) &
@@ -3146,6 +3554,12 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
     e.emptyTag("Default",
       xlsxAttr("Extension", d.extension) &
       xlsxAttr("ContentType", d.contentType))
+  for m in doc.authoredMedia:
+    if defaultExts.hasKey(m.ext): continue
+    defaultExts[m.ext] = true
+    e.emptyTag("Default",
+      xlsxAttr("Extension", m.ext) &
+      xlsxAttr("ContentType", picContentType(m.ext)))
   e.emptyTag("Override",
     xlsxAttr("PartName", "/xl/workbook.xml") &
     xlsxAttr("ContentType",
@@ -3161,6 +3575,16 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
         xlsxAttr("PartName", "/xl/worksheets/sheet" & $s.sheetId & ".xml") &
         xlsxAttr("ContentType",
           "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"))
+  let dNums = drawingNums(doc)
+  for s in doc.sheets:
+    if s.pictures.len == 0 or s.isChartSheet: continue
+    let (dfound, _) = carriedDrawingPath(doc, s)
+    if dfound: continue
+    e.emptyTag("Override",
+      xlsxAttr("PartName",
+        "/xl/drawings/drawing" & $dNums.getOrDefault(s.name, 1) & ".xml") &
+      xlsxAttr("ContentType",
+        "application/vnd.openxmlformats-officedocument.drawing+xml"))
   for s in doc.sheets:
     for t in s.tables:
       e.emptyTag("Override",
@@ -3202,6 +3626,11 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
       modeledParts["xl/worksheets/sheet" & $s.sheetId & ".xml"] = true
     for t in s.tables:
       modeledParts["xl/tables/table" & $t.partNum & ".xml"] = true
+    if s.pictures.len > 0 and not s.isChartSheet:
+      let (dfound, _) = carriedDrawingPath(doc, s)
+      if not dfound:
+        modeledParts["xl/drawings/drawing" &
+          $dNums.getOrDefault(s.name, 1) & ".xml"] = true
   modeledParts["xl/styles.xml"] = true
   modeledParts["xl/theme/theme1.xml"] = true
   if doc.sst.len > 0:
@@ -3431,11 +3860,41 @@ proc buildParts(doc: var XlsxDoc, e: var XlsxEmit):
         "xl/worksheets/sheet" & $doc.sheets[si].sheetId & ".xml"),
         e.toBytes())
       e.clear()
+  var skipDrawingOwners = initTable[string, bool]()
   for s in doc.sheets:
     for t in s.tables:
       e.writeTableXml(t)
       result.add ("xl/tables/table" & $t.partNum & ".xml", e.toBytes())
       e.clear()
+  for m in doc.authoredMedia:
+    result.add ("xl/media/image" & $m.num & "." & m.ext, m.bytes)
+  for s in doc.sheets:
+    if s.pictures.len == 0: continue
+    if s.drawingRid != "":
+      let (dfound, _) = carriedDrawingPath(doc, s)
+      if not dfound:
+        raise newException(XlsxError,
+          "carried drawing part not found for sheet: " & s.name)
+    let built = buildDrawingPart(doc, s)
+    skipDrawingOwners[built.path] = true
+    result.add (built.path, built.data)
+    e.decl()
+    e.openTag("Relationships",
+      xlsxAttr("xmlns",
+        "http://schemas.openxmlformats.org/package/2006/relationships"))
+    for entry in built.rels:
+      var attrs = xlsxAttr("Id", entry.id) &
+        xlsxAttr("Type", entry.relType) &
+        xlsxAttr("Target", entry.target)
+      if entry.targetMode != "":
+        attrs.add xlsxAttr("TargetMode", entry.targetMode)
+      e.emptyTag("Relationship", attrs)
+    e.closeTag("Relationships")
+    let dslash = built.path.rfind('/')
+    let drelsPath = built.path[0 .. dslash] & "_rels/" &
+      built.path[dslash + 1 .. ^1] & ".rels"
+    result.add (drelsPath, e.toBytes())
+    e.clear()
   # Carried rels parts for owners the writer does not regenerate
   # (drawings, pivot tables, comments, ...): verbatim from the
   # package graph, keyed by owner part path.
@@ -3448,6 +3907,7 @@ proc buildParts(doc: var XlsxDoc, e: var XlsxEmit):
         isSheetOwner = true
         break
     if isSheetOwner: continue
+    if skipDrawingOwners.hasKey(owner): continue
     let slash = owner.rfind('/')
     let relsPath = if slash < 0: "_rels/" & owner & ".rels"
       else: owner[0 .. slash] & "_rels/" & owner[slash + 1 .. ^1] & ".rels"

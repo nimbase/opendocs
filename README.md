@@ -339,6 +339,7 @@ d.close()
 - [x] XLSX writer W4a (chartsheet carry-through on open-edit)
 - [x] XLSX writer W4b (array/dataTable formula preservation and authoring)
 - [x] XLSX writer W4c (table/ListObject authoring)
+- [x] XLSX writer W4d (picture authoring with carried-drawing merge)
 - [ ] PPTX read + write
 - [x] DOCX high-level builder API (compose documents without touching the model)
 - [x] DOCX accept/reject revisions API

@@ -331,9 +331,28 @@ instead of dropping:
   ref excludes totals rows), `noAutoFilter`, explicit
   `autoFilterRef` and `columns`.
 
-See `tests/t_xlsx_write.nim` (72/72: W1 cells, W2 extras, W3 styles,
+## W4d pictures
+
+- `addPicture(doc, sheet, XlsxPicture)` anchors a picture over cells
+  (one-cell anchor) and `addPictureFromFile(doc, sheet, cell, path)`
+  reads bytes from disk. Extensions follow excelize
+  `supportedImageTypes` (`jpg` to `jpeg`, `tif` to `tiff`); empty ext
+  sniffs png/jpeg/gif/bmp magic. Sizes derive from png/gif/bmp/jpeg
+  headers at 9525 EMU/px unless `widthEmu`/`heightEmu` are given
+  (required for svg/emf/wmf/etc.). Identical bytes+ext dedupe to one
+  media part. Returns the media number.
+- Emission: authored media under `xl/media/image<N>.<ext>` (numbering
+  skips carried media), one generated drawing part per sheet with
+  `rIdD<n>` sheet rel, drawing rels to media, content-type Defaults
+  per extension plus drawing Overrides.
+- Sheets with a carried drawing part merge new anchors into it
+  (existing anchors untouched, cNvPr ids continue past the carried
+  max, drawing rels merged). A carried drawing reference whose part
+  is missing fails loudly at add/save.
+
+See `tests/t_xlsx_write.nim` (75/75: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
 P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets,
-W4b array formulas, W4c tables).
+W4b array formulas, W4c tables, W4d pictures).

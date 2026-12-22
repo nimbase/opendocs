@@ -297,6 +297,18 @@ func bytesToStr(b: seq[byte]): string =
   if b.len > 0:
     copyMem(addr result[0], unsafeAddr b[0], b.len)
 
+func makePng(w, h: int): seq[byte] =
+  ## Minimal PNG signature + IHDR header (sniffer reads dims only).
+  result = @[0x89'u8, 'P'.byte, 'N'.byte, 'G'.byte, 0x0D'u8, 0x0A'u8,
+    0x1A'u8, 0x0A'u8, 0'u8, 0'u8, 0'u8, 13'u8,
+    'I'.byte, 'H'.byte, 'D'.byte, 'R'.byte]
+  for shift in [24, 16, 8, 0]:
+    result.add byte((w shr shift) and 0xFF)
+  for shift in [24, 16, 8, 0]:
+    result.add byte((h shr shift) and 0xFF)
+  for _ in 0 ..< 9:
+    result.add 0'u8
+
 suite "xlsx writer open-edit":
   test "edit a built file, untouched data survives":
     var doc = newXlsxDoc()
@@ -1541,6 +1553,114 @@ suite "xlsx writer W4c tables":
     check "totalsRowCount=\"1\"" in xml
     check "name=\"Value\"" in xml
     check "ref=\"A1:A2\"" in xml # autoFilter excludes totals row
+
+suite "xlsx writer W4d pictures":
+  test "addPicture emits media, drawing, rels, content types":
+    let png1 = makePng(4, 2)
+    let png2 = makePng(1, 1)
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "x")
+    check doc.addPicture("Sheet1", XlsxPicture(bytes: png1, cell: "B2")) == 1
+    check doc.addPicture("Sheet1", XlsxPicture(bytes: png1, cell: "C3")) == 1
+    check doc.addPicture("Sheet1", XlsxPicture(bytes: png2, cell: "E5")) == 2
+    check doc.addPicture("Sheet1", XlsxPicture(
+      bytes: strToBytes("<svg/>"), ext: "svg", cell: "G1",
+      widthEmu: 100000, heightEmu: 50000)) == 3
+    expect XlsxError:
+      discard doc.addPicture("Sheet1", XlsxPicture(cell: "A1"))
+    expect XlsxError:
+      discard doc.addPicture("Sheet1", XlsxPicture(bytes: png1, ext: "xyz",
+        cell: "A1"))
+    expect XlsxError:
+      discard doc.addPicture("Sheet1", XlsxPicture(bytes: png1, cell: "bogus"))
+    expect XlsxError: # svg without explicit EMU size cannot sniff
+      discard doc.addPicture("Sheet1", XlsxPicture(
+        bytes: strToBytes("<svg/>"), ext: "svg", cell: "A1"))
+    expect XlsxError:
+      discard doc.addPicture("Sheet1", XlsxPicture(bytes: png1, cell: "A1",
+        offsetXEmu: -1))
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    check arch.readEntry("xl/media/image1.png") == png1
+    check arch.readEntry("xl/media/image2.png") == png2
+    let drawing = bytesToStr(arch.readEntry("xl/drawings/drawing1.xml"))
+    check "oneCellAnchor" in drawing
+    check "image1.png" in drawing
+    check "cx=\"38100\"" in drawing # 4px * 9525
+    check "cx=\"100000\"" in drawing # explicit EMU wins
+    let drels = bytesToStr(
+      arch.readEntry("xl/drawings/_rels/drawing1.xml.rels"))
+    check "../media/image1.png" in drels
+    check "../media/image2.png" in drels
+    check "../media/image3.svg" in drels
+    let srels = bytesToStr(
+      arch.readEntry("xl/worksheets/_rels/sheet1.xml.rels"))
+    check "Id=\"rIdD1\"" in srels
+    check "../drawings/drawing1.xml" in srels
+    let sheetXml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "<drawing r:id=\"rIdD1\"/>" in sheetXml
+    let cts = bytesToStr(arch.readEntry("[Content_Types].xml"))
+    check "Extension=\"png\"" in cts
+    check "image/png" in cts
+    check "/xl/drawings/drawing1.xml" in cts
+    check "drawing+xml" in cts
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getCellValue("Sheet1", "A1") == "x"
+
+  test "addPictureFromFile reads and sniffs":
+    let path = getTempDir() / "nimbase-pic-test.png"
+    try:
+      writeFile(path, bytesToStr(makePng(2, 2)))
+      var doc = newXlsxDoc()
+      check doc.addPictureFromFile("Sheet1", "B2", path) == 1
+      check doc.sheets[0].pictures[0].ext == "png"
+      check doc.sheets[0].pictures[0].widthEmu == 19050
+    finally:
+      try: removeFile(path)
+      except OSError: discard
+
+  test "pictures merge into a carried drawing part":
+    var w = newZipWriter()
+    w.addFile("_rels/.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""")
+    w.addFile("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>""")
+    w.addFile("xl/_rels/workbook.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>""")
+    w.addFile("xl/worksheets/sheet1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>data</t></is></c></row></sheetData><drawing r:id="rId1"/></worksheet>""")
+    w.addFile("xl/worksheets/_rels/sheet1.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>""")
+    w.addFile("xl/drawings/drawing1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:oneCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="5" name="existing.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill></pic:pic></a:graphicData></xdr:graphic></xdr:oneCellAnchor></xdr:wsDr>""")
+    w.addFile("xl/drawings/_rels/drawing1.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>""")
+    w.addFile("xl/media/image1.png", strToBytes("oldpng"))
+    w.addFile("xl/styles.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>""")
+    var doc = openXlsxForEditBytes(w.toBytes())
+    check doc.sheets[0].drawingRid == "rId1"
+    let png = makePng(2, 2)
+    check doc.addPicture("Sheet1", XlsxPicture(bytes: png, cell: "B2")) == 2
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let drawing = bytesToStr(arch.readEntry("xl/drawings/drawing1.xml"))
+    check "existing.png" in drawing # carried anchor untouched
+    check "image2.png" in drawing # new anchor appended
+    check "id=\"6\"" in drawing # cNvPr id past carried max
+    let drels = bytesToStr(
+      arch.readEntry("xl/drawings/_rels/drawing1.xml.rels"))
+    check "Id=\"rId1\"" in drels
+    check "../media/image1.png" in drels
+    check "../media/image2.png" in drels
+    check arch.readEntry("xl/media/image2.png") == png
+    check arch.readEntry("xl/media/image1.png") == strToBytes("oldpng")
+    let sheetXml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "<drawing r:id=\"rId1\"/>" in sheetXml
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getCellValue("Sheet1", "A1") == "data"
 
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
