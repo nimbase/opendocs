@@ -22,6 +22,8 @@
 ## raw color specs, gradient authoring, dxfs/conditional formatting,
 ## data validation, and row/column styles. W3+ P2a adds full
 ## sheetPr/sheetViews/sheetFormatPr and workbook struct carry.
+## W3+ P2b adds the print setup group (options/margins/pageSetup/
+## headerFooter/breaks).
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -139,6 +141,18 @@ type
     hasPr*: bool
     views*: seq[XlsxSheetView] ## `<sheetViews>` in file order
     formatPr*: XlsxSheetFormatPr ## `<sheetFormatPr>` defaults
+    printOptions*: XlsxPrintOptions
+    hasPrintOptions*: bool
+    pageMargins*: XlsxPageMargins
+    hasPageMargins*: bool
+    pageSetup*: XlsxPageSetup
+    hasPageSetup*: bool
+    headerFooter*: XlsxHeaderFooter
+    hasHeaderFooter*: bool
+    rowBreaks*: XlsxBreaks
+    hasRowBreaks*: bool
+    colBreaks*: XlsxBreaks
+    hasColBreaks*: bool
 
   XlsxWriteOpts* = object
     ## Spill policy for large saves (mirrors `XlsxReadOpts` caps style).
@@ -725,6 +739,66 @@ proc freezePanes*(doc: var XlsxDoc, sheet, cellRef: string) =
   else:
     doc.sheets[idx].views.add view
 
+proc setPrintOptions*(doc: var XlsxDoc, sheet: string,
+    opts: XlsxPrintOptions) =
+  ## Set `<printOptions>` flags (gridLines/headings/centering).
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].printOptions = opts
+  doc.sheets[idx].hasPrintOptions = true
+
+proc setPageMargins*(doc: var XlsxDoc, sheet: string,
+    margins: XlsxPageMargins) =
+  ## Set `<pageMargins>` (inches).
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].pageMargins = margins
+  doc.sheets[idx].hasPageMargins = true
+
+proc setPageSetup*(doc: var XlsxDoc, sheet: string,
+    setup: XlsxPageSetup) =
+  ## Set `<pageSetup>`. Orientation/pageOrder values and negative
+  ## fit dimensions fail loudly; other values pass through verbatim.
+  if setup.orientation notin ["", "portrait", "landscape"]:
+    raise newException(XlsxError,
+      "unknown page orientation: " & setup.orientation)
+  if setup.pageOrder notin ["", "downThenOver", "overThenDown"]:
+    raise newException(XlsxError, "unknown page order: " & setup.pageOrder)
+  if setup.hasFitToWidth and setup.fitToWidth < 0:
+    raise newException(XlsxError, "fitToWidth must not be negative")
+  if setup.hasFitToHeight and setup.fitToHeight < 0:
+    raise newException(XlsxError, "fitToHeight must not be negative")
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].pageSetup = setup
+  doc.sheets[idx].hasPageSetup = true
+
+proc setHeaderFooter*(doc: var XlsxDoc, sheet: string,
+    hf: XlsxHeaderFooter) =
+  ## Set `<headerFooter>` texts (Excel &-codes verbatim).
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].headerFooter = hf
+  doc.sheets[idx].hasHeaderFooter = true
+
+proc addRowBreak*(doc: var XlsxDoc, sheet: string, afterRow: int,
+    manual = true) =
+  ## Manual page break after a row (1-based row it follows).
+  if afterRow < 1 or afterRow >= XlsxMaxRows:
+    raise newException(XlsxError,
+      "row break out of range: " & $afterRow)
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].hasRowBreaks = true
+  doc.sheets[idx].rowBreaks.brks.add XlsxBrk(id: afterRow, min: 0,
+    max: 16383, man: manual)
+
+proc addColBreak*(doc: var XlsxDoc, sheet: string, afterCol: int,
+    manual = true) =
+  ## Manual page break after a column (1-based column it follows).
+  if afterCol < 1 or afterCol >= XlsxMaxCols:
+    raise newException(XlsxError,
+      "column break out of range: " & $afterCol)
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].hasColBreaks = true
+  doc.sheets[idx].colBreaks.brks.add XlsxBrk(id: afterCol, min: 0,
+    max: XlsxMaxRows, man: manual)
+
 # ------------------------------------------------------- W3: styles
 
 func builtinNumFmtId(code: string): int =
@@ -1183,6 +1257,24 @@ proc writeCfRule(e: var XlsxEmit, rule: XlsxCfRule) =
     discard
   e.closeTag("cfRule")
 
+proc writeBreaks(e: var XlsxEmit, tag: string, breaks: XlsxBreaks) =
+  ## `<rowBreaks>`/`<colBreaks>` with computed count; a stored
+  ## manualBreakCount of 0 recomputes from `man` flags.
+  var manual = breaks.manualBreakCount
+  if manual == 0:
+    for b in breaks.brks:
+      if b.man: inc manual
+  var attrs = xlsxAttr("count", $breaks.brks.len)
+  if manual != 0: attrs.add xlsxAttr("manualBreakCount", $manual)
+  e.openTag(tag, attrs)
+  for b in breaks.brks:
+    var battrs = xlsxAttr("id", $b.id) & xlsxAttr("min", $b.min) &
+      xlsxAttr("max", $b.max)
+    if b.man: battrs.add xlsxAttr("man", "1")
+    if b.pt: battrs.add xlsxAttr("pt", "1")
+    e.emptyTag("brk", battrs)
+  e.closeTag(tag)
+
 proc writeSheetView(e: var XlsxEmit, v: XlsxSheetView) =
   ## One `sheetViews/sheetView` element (reader inverse in `sheet.nim`).
   var attrs = ""
@@ -1446,6 +1538,81 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
       if h.location != "": attrs.add xlsxAttr("location", h.location)
       e.emptyTag("hyperlink", attrs)
     e.closeTag("hyperlinks")
+  if s.hasPrintOptions:
+    var attrs = ""
+    if s.printOptions.gridLines: attrs.add xlsxAttr("gridLines", "1")
+    if s.printOptions.gridLinesSet:
+      attrs.add xlsxAttr("gridLinesSet", "1")
+    if s.printOptions.headings: attrs.add xlsxAttr("headings", "1")
+    if s.printOptions.horizontalCentered:
+      attrs.add xlsxAttr("horizontalCentered", "1")
+    if s.printOptions.verticalCentered:
+      attrs.add xlsxAttr("verticalCentered", "1")
+    e.emptyTag("printOptions", attrs)
+  if s.hasPageMargins:
+    e.emptyTag("pageMargins",
+      xlsxAttr("left", $s.pageMargins.left) &
+      xlsxAttr("right", $s.pageMargins.right) &
+      xlsxAttr("top", $s.pageMargins.top) &
+      xlsxAttr("bottom", $s.pageMargins.bottom) &
+      xlsxAttr("header", $s.pageMargins.header) &
+      xlsxAttr("footer", $s.pageMargins.footer))
+  if s.hasPageSetup:
+    let ps = s.pageSetup
+    var attrs = ""
+    if ps.blackAndWhite: attrs.add xlsxAttr("blackAndWhite", "1")
+    if ps.cellComments != "": attrs.add xlsxAttr("cellComments", ps.cellComments)
+    if ps.copies != 0: attrs.add xlsxAttr("copies", $ps.copies)
+    if ps.draft: attrs.add xlsxAttr("draft", "1")
+    if ps.errors != "": attrs.add xlsxAttr("errors", ps.errors)
+    if ps.firstPageNumber != "":
+      attrs.add xlsxAttr("firstPageNumber", ps.firstPageNumber)
+    if ps.hasFitToHeight:
+      attrs.add xlsxAttr("fitToHeight", $ps.fitToHeight)
+    if ps.hasFitToWidth: attrs.add xlsxAttr("fitToWidth", $ps.fitToWidth)
+    if ps.horizontalDpi != "":
+      attrs.add xlsxAttr("horizontalDpi", ps.horizontalDpi)
+    if ps.rid != "": attrs.add xlsxAttr("r:id", ps.rid)
+    if ps.orientation != "": attrs.add xlsxAttr("orientation", ps.orientation)
+    if ps.pageOrder != "": attrs.add xlsxAttr("pageOrder", ps.pageOrder)
+    if ps.paperHeight != "": attrs.add xlsxAttr("paperHeight", ps.paperHeight)
+    if ps.hasPaperSize: attrs.add xlsxAttr("paperSize", $ps.paperSize)
+    if ps.paperWidth != "": attrs.add xlsxAttr("paperWidth", ps.paperWidth)
+    if ps.scale != 0: attrs.add xlsxAttr("scale", $ps.scale)
+    if ps.useFirstPageNumber:
+      attrs.add xlsxAttr("useFirstPageNumber", "1")
+    if ps.usePrinterDefaults:
+      attrs.add xlsxAttr("usePrinterDefaults", "1")
+    if ps.verticalDpi != "": attrs.add xlsxAttr("verticalDpi", ps.verticalDpi)
+    e.emptyTag("pageSetup", attrs)
+  if s.hasHeaderFooter:
+    let hf = s.headerFooter
+    var attrs = ""
+    if hf.differentOddEven: attrs.add xlsxAttr("differentOddEven", "1")
+    if hf.differentFirst: attrs.add xlsxAttr("differentFirst", "1")
+    if hf.hasScaleWithDoc:
+      attrs.add xlsxAttr("scaleWithDoc", if hf.scaleWithDoc: "1" else: "0")
+    if hf.hasAlignWithMargins:
+      attrs.add xlsxAttr("alignWithMargins",
+        if hf.alignWithMargins: "1" else: "0")
+    let hasText = hf.oddHeader != "" or hf.oddFooter != "" or
+      hf.evenHeader != "" or hf.evenFooter != "" or
+      hf.firstHeader != "" or hf.firstFooter != ""
+    if not hasText:
+      e.emptyTag("headerFooter", attrs)
+    else:
+      e.openTag("headerFooter", attrs)
+      if hf.oddHeader != "": e.elemNode("oddHeader", hf.oddHeader)
+      if hf.oddFooter != "": e.elemNode("oddFooter", hf.oddFooter)
+      if hf.evenHeader != "": e.elemNode("evenHeader", hf.evenHeader)
+      if hf.evenFooter != "": e.elemNode("evenFooter", hf.evenFooter)
+      if hf.firstHeader != "": e.elemNode("firstHeader", hf.firstHeader)
+      if hf.firstFooter != "": e.elemNode("firstFooter", hf.firstFooter)
+      e.closeTag("headerFooter")
+  if s.hasRowBreaks:
+    e.writeBreaks("rowBreaks", s.rowBreaks)
+  if s.hasColBreaks:
+    e.writeBreaks("colBreaks", s.colBreaks)
   e.closeTag("worksheet")
 
 proc writeSheetRelsXml(e: var XlsxEmit, s: XlsxWSheet): bool =
@@ -2587,6 +2754,30 @@ proc openXlsxForEditBytes*(data: seq[byte],
       result.sheets[result.sheetIdx[name.toLowerAscii()]].views = s.views
       result.sheets[result.sheetIdx[name.toLowerAscii()]].formatPr =
         s.formatPr
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].printOptions =
+        s.printOptions
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasPrintOptions =
+        s.hasPrintOptions
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].pageMargins =
+        s.pageMargins
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasPageMargins =
+        s.hasPageMargins
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].pageSetup =
+        s.pageSetup
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasPageSetup =
+        s.hasPageSetup
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].headerFooter =
+        s.headerFooter
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasHeaderFooter =
+        s.hasHeaderFooter
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].rowBreaks =
+        s.rowBreaks
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasRowBreaks =
+        s.hasRowBreaks
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].colBreaks =
+        s.colBreaks
+      result.sheets[result.sheetIdx[name.toLowerAscii()]].hasColBreaks =
+        s.hasColBreaks
       for row in s.rows:
         for c in row.cells:
           result.hydrateCell(f, name, c)

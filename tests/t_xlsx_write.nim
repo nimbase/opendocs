@@ -928,6 +928,75 @@ suite "xlsx writer W3+ P2a struct carry":
     check not pr.outlinePr.summaryRight
     check pr.pageSetUpPr.fitToPage
 
+suite "xlsx writer W3+ P2b print setup":
+  test "fixture1 print group survives open-edit":
+    var doc = openXlsxForEdit("tests/fixtures/xlsx/fixture1.xlsx")
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let sheet = f.getSheet("Fruit")
+    check sheet.hasPrintOptions
+    check sheet.printOptions.gridLinesSet
+    check not sheet.printOptions.gridLines
+    check sheet.hasPageMargins
+    check sheet.pageMargins.left == 0.7875
+    check sheet.pageMargins.top == 1.05277777777778
+    check sheet.hasPageSetup
+    check sheet.pageSetup.hasPaperSize
+    check sheet.pageSetup.paperSize == 9
+    check sheet.pageSetup.orientation == "portrait"
+    check sheet.pageSetup.scale == 100
+    check sheet.pageSetup.hasFitToWidth
+    check sheet.pageSetup.fitToWidth == 1
+    check sheet.hasHeaderFooter
+    check "&\"Times New Roman\"&12&A" in sheet.headerFooter.oddHeader
+    check "&P" in sheet.headerFooter.oddFooter
+
+  test "print setters and breaks round-trip":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "x")
+    doc.setPrintOptions("Sheet1", XlsxPrintOptions(headings: true,
+      horizontalCentered: true))
+    doc.setPageMargins("Sheet1", XlsxPageMargins(left: 0.25, right: 0.5,
+      top: 0.75, bottom: 1.0, header: 0.3, footer: 0.3))
+    doc.setPageSetup("Sheet1", XlsxPageSetup(orientation: "landscape",
+      paperSize: 1, hasPaperSize: true, fitToWidth: 1, hasFitToWidth: true,
+      fitToHeight: 0, hasFitToHeight: true, scale: 85))
+    doc.setHeaderFooter("Sheet1", XlsxHeaderFooter(
+      oddFooter: "Page &P of &N", differentOddEven: true))
+    doc.addRowBreak("Sheet1", 5)
+    doc.addColBreak("Sheet1", 2, manual = false)
+    expect XlsxError:
+      doc.setPageSetup("Sheet1", XlsxPageSetup(orientation: "sideways"))
+    expect XlsxError:
+      doc.addRowBreak("Sheet1", 0)
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let xml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "<rowBreaks" in xml
+    check "manualBreakCount=\"1\"" in xml
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let sheet = f.getSheet("Sheet1")
+    check sheet.hasPrintOptions
+    check sheet.printOptions.headings
+    check sheet.printOptions.horizontalCentered
+    check sheet.pageMargins.left == 0.25
+    check sheet.pageMargins.bottom == 1.0
+    check sheet.pageSetup.orientation == "landscape"
+    check sheet.pageSetup.paperSize == 1
+    check sheet.pageSetup.fitToHeight == 0
+    check sheet.headerFooter.oddFooter == "Page &P of &N"
+    check sheet.headerFooter.differentOddEven
+    check sheet.hasRowBreaks
+    check sheet.rowBreaks.brks.len == 1
+    check sheet.rowBreaks.brks[0].id == 5
+    check sheet.rowBreaks.brks[0].man
+    check sheet.rowBreaks.manualBreakCount == 1
+    check sheet.hasColBreaks
+    check sheet.colBreaks.brks[0].id == 2
+    check not sheet.colBreaks.brks[0].man
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

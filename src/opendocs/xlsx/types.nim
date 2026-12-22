@@ -503,6 +503,78 @@ type
     lowestEdited*: string
     rupBuild*: string
 
+  XlsxPrintOptions* = object
+    ## `printOptions` flags (excelize `xlsxPrintOptions` parity).
+    gridLines*: bool
+    gridLinesSet*: bool
+    headings*: bool
+    horizontalCentered*: bool
+    verticalCentered*: bool
+
+  XlsxPageMargins* = object
+    ## `pageMargins` values in inches (excelize `xlsxPageMargins`).
+    left*: float
+    right*: float
+    top*: float
+    bottom*: float
+    header*: float
+    footer*: float
+
+  XlsxPageSetup* = object
+    ## `pageSetup` (excelize `xlsxPageSetUp` parity). Pointer-int
+    ## attrs (`fitToWidth`, `fitToHeight`, `paperSize`) carry flags.
+    blackAndWhite*: bool
+    cellComments*: string
+    copies*: int
+    draft*: bool
+    errors*: string
+    firstPageNumber*: string
+    fitToHeight*: int
+    hasFitToHeight*: bool
+    fitToWidth*: int
+    hasFitToWidth*: bool
+    horizontalDpi*: string
+    rid*: string ## printer-settings rel id, "" when absent
+    orientation*: string
+    pageOrder*: string
+    paperHeight*: string
+    paperSize*: int
+    hasPaperSize*: bool
+    paperWidth*: string
+    scale*: int
+    useFirstPageNumber*: bool
+    usePrinterDefaults*: bool
+    verticalDpi*: string
+
+  XlsxHeaderFooter* = object
+    ## `headerFooter` (excelize `xlsxHeaderFooter` parity). Text
+    ## children keep Excel &-codes verbatim.
+    differentOddEven*: bool
+    differentFirst*: bool
+    scaleWithDoc*: bool
+    hasScaleWithDoc*: bool
+    alignWithMargins*: bool
+    hasAlignWithMargins*: bool
+    oddHeader*: string
+    oddFooter*: string
+    evenHeader*: string
+    evenFooter*: string
+    firstHeader*: string
+    firstFooter*: string
+
+  XlsxBrk* = object
+    ## One manual/page `brk` (excelize `xlsxBrk` parity).
+    id*: int ## row/col after which the break falls
+    min*: int
+    max*: int
+    man*: bool ## manual break
+    pt*: bool ## break is a page break (vs column/row break point)
+
+  XlsxBreaks* = object
+    ## `rowBreaks`/`colBreaks` collection (excelize `xlsxBreaks`).
+    brks*: seq[XlsxBrk]
+    manualBreakCount*: int ## stored attr, 0 = recompute from `man`
+
   XlsxSheet* = object
     name*: string
     sheetId*: int
@@ -520,6 +592,18 @@ type
     hyperlinks*: seq[XlsxHyperlink] ## in file order
     conditionalFormats*: seq[XlsxConditionalFormatting] ## in file order
     dataValidations*: seq[XlsxDataValidation] ## in file order
+    printOptions*: XlsxPrintOptions ## parsed `<printOptions>`
+    hasPrintOptions*: bool
+    pageMargins*: XlsxPageMargins ## parsed `<pageMargins>`
+    hasPageMargins*: bool
+    pageSetup*: XlsxPageSetup ## parsed `<pageSetup>`
+    hasPageSetup*: bool
+    headerFooter*: XlsxHeaderFooter ## parsed `<headerFooter>`
+    hasHeaderFooter*: bool
+    rowBreaks*: XlsxBreaks ## parsed `<rowBreaks>`
+    hasRowBreaks*: bool
+    colBreaks*: XlsxBreaks ## parsed `<colBreaks>`
+    hasColBreaks*: bool
     cols*: seq[XlsxCol] ## in file order; last matching range wins
     defaultColWidth*: float
     hasDefaultColWidth*: bool

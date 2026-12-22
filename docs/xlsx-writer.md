@@ -207,7 +207,19 @@ instead of dropping:
 - Helpers: `setActiveSheet(doc, sheet)`, `freezePanes(doc, sheet, "C3")`
   (replaces the first view pane/selections; `A1` fails loudly).
 
-See `tests/t_xlsx_write.nim` (53/53: W1 cells, W2 extras, W3 styles,
+## W3+ P2b print setup
+
+- Modeled and carried through open-edit: `printOptions`,
+  `pageMargins`, `pageSetup` (including the printer-settings `r:id`,
+  carried as a value; rels preservation is P2d), `headerFooter`
+  (Excel &-codes verbatim), `rowBreaks`/`colBreaks`.
+- Setters: `setPrintOptions`, `setPageMargins`, `setPageSetup`
+  (orientation/pageOrder/fit validation), `setHeaderFooter`,
+  `addRowBreak(doc, sheet, afterRow)`, `addColBreak(doc, sheet,
+  afterCol)`. Break counts emit from the brk list; a stored
+  `manualBreakCount` of 0 recomputes from `man` flags.
+
+See `tests/t_xlsx_write.nim` (55/55: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
-W3+ P0/P1 fidelity and styles depth, P2a struct carry).
+W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print).

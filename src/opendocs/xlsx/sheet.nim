@@ -483,6 +483,103 @@ proc parseSheet(f: XlsxFile, name: string): XlsxSheet =
   if dvsNode != nil:
     for dvNode in childElemsL(dvsNode, "dataValidation"):
       result.dataValidations.add parseDataValidation(dvNode)
+  let poNode = firstChildL(root, "printOptions")
+  result.hasPrintOptions = poNode != nil
+  if poNode != nil:
+    result.printOptions.gridLines = boolAttr(poNode, "gridLines")
+    result.printOptions.gridLinesSet = boolAttr(poNode, "gridLinesSet")
+    result.printOptions.headings = boolAttr(poNode, "headings")
+    result.printOptions.horizontalCentered = boolAttr(poNode,
+      "horizontalCentered")
+    result.printOptions.verticalCentered = boolAttr(poNode,
+      "verticalCentered")
+  let pmNode = firstChildL(root, "pageMargins")
+  result.hasPageMargins = pmNode != nil
+  if pmNode != nil:
+    result.pageMargins.left = floatAttr(pmNode, "left", 0.0)
+    result.pageMargins.right = floatAttr(pmNode, "right", 0.0)
+    result.pageMargins.top = floatAttr(pmNode, "top", 0.0)
+    result.pageMargins.bottom = floatAttr(pmNode, "bottom", 0.0)
+    result.pageMargins.header = floatAttr(pmNode, "header", 0.0)
+    result.pageMargins.footer = floatAttr(pmNode, "footer", 0.0)
+  let psNode = firstChildL(root, "pageSetup")
+  result.hasPageSetup = psNode != nil
+  if psNode != nil:
+    result.pageSetup.blackAndWhite = boolAttr(psNode, "blackAndWhite")
+    result.pageSetup.cellComments = optAttr(psNode, "cellComments")
+    result.pageSetup.copies = intAttr(psNode, "copies", 0)
+    result.pageSetup.draft = boolAttr(psNode, "draft")
+    result.pageSetup.errors = optAttr(psNode, "errors")
+    result.pageSetup.firstPageNumber = optAttr(psNode, "firstPageNumber")
+    let (hFh, fH) =
+      try: optIntAttr(psNode, "fitToHeight")
+      except ValueError as e:
+        raise newException(XlsxError, e.msg & " in " & part)
+    result.pageSetup.hasFitToHeight = hFh
+    result.pageSetup.fitToHeight = fH
+    let (hFw, fW) =
+      try: optIntAttr(psNode, "fitToWidth")
+      except ValueError as e:
+        raise newException(XlsxError, e.msg & " in " & part)
+    result.pageSetup.hasFitToWidth = hFw
+    result.pageSetup.fitToWidth = fW
+    result.pageSetup.horizontalDpi = optAttr(psNode, "horizontalDpi")
+    result.pageSetup.rid = optAttr(psNode, "r:id")
+    result.pageSetup.orientation = optAttr(psNode, "orientation")
+    result.pageSetup.pageOrder = optAttr(psNode, "pageOrder")
+    result.pageSetup.paperHeight = optAttr(psNode, "paperHeight")
+    let (hPs, pS) =
+      try: optIntAttr(psNode, "paperSize")
+      except ValueError as e:
+        raise newException(XlsxError, e.msg & " in " & part)
+    result.pageSetup.hasPaperSize = hPs
+    result.pageSetup.paperSize = pS
+    result.pageSetup.paperWidth = optAttr(psNode, "paperWidth")
+    result.pageSetup.scale = intAttr(psNode, "scale", 0)
+    result.pageSetup.useFirstPageNumber = boolAttr(psNode,
+      "useFirstPageNumber")
+    result.pageSetup.usePrinterDefaults = boolAttr(psNode,
+      "usePrinterDefaults")
+    result.pageSetup.verticalDpi = optAttr(psNode, "verticalDpi")
+  let hfNode = firstChildL(root, "headerFooter")
+  result.hasHeaderFooter = hfNode != nil
+  if hfNode != nil:
+    result.headerFooter.differentOddEven = boolAttr(hfNode,
+      "differentOddEven")
+    result.headerFooter.differentFirst = boolAttr(hfNode, "differentFirst")
+    let (hSwd, vSwd) = optApply(hfNode, "scaleWithDoc")
+    result.headerFooter.hasScaleWithDoc = hSwd
+    result.headerFooter.scaleWithDoc = vSwd
+    let (hAwm, vAwm) = optApply(hfNode, "alignWithMargins")
+    result.headerFooter.hasAlignWithMargins = hAwm
+    result.headerFooter.alignWithMargins = vAwm
+    let oddH = firstChildL(hfNode, "oddHeader")
+    if oddH != nil: result.headerFooter.oddHeader = childText(oddH)
+    let oddF = firstChildL(hfNode, "oddFooter")
+    if oddF != nil: result.headerFooter.oddFooter = childText(oddF)
+    let evenH = firstChildL(hfNode, "evenHeader")
+    if evenH != nil: result.headerFooter.evenHeader = childText(evenH)
+    let evenF = firstChildL(hfNode, "evenFooter")
+    if evenF != nil: result.headerFooter.evenFooter = childText(evenF)
+    let firstH = firstChildL(hfNode, "firstHeader")
+    if firstH != nil: result.headerFooter.firstHeader = childText(firstH)
+    let firstF = firstChildL(hfNode, "firstFooter")
+    if firstF != nil: result.headerFooter.firstFooter = childText(firstF)
+  for (nodeName, isRow) in [("rowBreaks", true), ("colBreaks", false)]:
+    let brNode = firstChildL(root, nodeName)
+    if brNode == nil: continue
+    var breaks = XlsxBreaks(
+      manualBreakCount: intAttr(brNode, "manualBreakCount", 0))
+    for bn in childElemsL(brNode, "brk"):
+      breaks.brks.add XlsxBrk(id: intAttr(bn, "id", 0),
+        min: intAttr(bn, "min", 0), max: intAttr(bn, "max", 0),
+        man: boolAttr(bn, "man"), pt: boolAttr(bn, "pt"))
+    if isRow:
+      result.hasRowBreaks = true
+      result.rowBreaks = breaks
+    else:
+      result.hasColBreaks = true
+      result.colBreaks = breaks
 
 proc getSheet*(f: XlsxFile, name: string): XlsxSheet =
   ## Parsed sheet by (any-case) name, cached after first parse.
