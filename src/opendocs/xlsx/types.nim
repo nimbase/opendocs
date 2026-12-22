@@ -47,6 +47,8 @@ type
     cells*: seq[Cell]
     hidden*: bool
     height*: float ## -1 = absent
+    styleIdx*: int ## `s` attr, -1 = absent
+    customFormat*: bool ## `customFormat` attr
 
   XlsxMerge* = object
     `ref`*: string ## range as written (`A1:B2` or `A1`)
@@ -69,6 +71,66 @@ type
     display*: string
     tooltip*: string
 
+  XlsxCfvo* = object
+    ## One colorScale/dataBar/iconSet threshold (`cfvo` element).
+    voType*: string ## "min", "max", "num", "percent", "formula", ...
+    val*: string ## threshold value as written, "" when absent
+
+  XlsxCfRule* = object
+    ## One conditional-formatting rule (excelize `xlsxCfRule` parity).
+    ## `cfType` values: cellIs, expression, text, timePeriod, top10,
+    ## aboveAverage, colorScale, dataBar, iconSet.
+    cfType*: string
+    priority*: int
+    dxfId*: int ## differential style index, -1 = none
+    stopIfTrue*: bool
+    operator*: string ## cellIs/text operator, "" when absent
+    text*: string ## text rule operand, "" when absent
+    timePeriod*: string ## timePeriod operand, "" when absent
+    rank*: int
+    hasRank*: bool
+    percent*: bool
+    bottom*: bool
+    aboveAverage*: bool
+    equalAverage*: bool
+    formulas*: seq[string] ## `<formula>` children in file order
+    cfvos*: seq[XlsxCfvo] ## colorScale/dataBar/iconSet thresholds
+    colors*: seq[XlsxColorSpec] ## colorScale colors in file order
+    color*: XlsxColorSpec ## dataBar color (hasColor gates emission)
+    hasColor*: bool
+    negativeColor*: XlsxColorSpec ## dataBar negative color
+    hasNegativeColor*: bool
+    iconSet*: string ## iconSet preset name, "" when absent
+    showValue*: bool
+    hasShowValue*: bool
+    reverseIcons*: bool
+    dataBarMinLength*: int ## dataBar minLength attr, 0 = absent
+    dataBarMaxLength*: int ## dataBar maxLength attr, 0 = absent
+
+  XlsxConditionalFormatting* = object
+    ## One `conditionalFormatting` block: sqref plus its rules.
+    sqref*: string
+    rules*: seq[XlsxCfRule]
+
+  XlsxDataValidation* = object
+    ## One `dataValidation` rule (excelize `DataValidation` parity).
+    ## `dvType` values: none, whole, decimal, list, date, time,
+    ## textLength, custom.
+    sqref*: string
+    dvType*: string
+    operator*: string
+    allowBlank*: bool
+    showDropDown*: bool ## raw `showDropDown` attr (OOXML inverted sense)
+    showErrorMessage*: bool
+    showInputMessage*: bool
+    errorStyle*: string
+    errorTitle*: string
+    error*: string
+    promptTitle*: string
+    prompt*: string
+    formula1*: string
+    formula2*: string
+
 
   XlsxCol* = object
     min*, max*: int ## 1-based inclusive column range
@@ -79,6 +141,21 @@ type
     customWidth*: bool
     outlineLevel*: int
     collapsed*: bool
+    styleIdx*: int ## `style` attr (cellXfs index), valid only when hasStyle
+    hasStyle*: bool
+
+  XlsxColorSpec* = object
+    ## Raw color as written in styles.xml (excelize `xlsxColor` parity):
+    ## kind "rgb" (raw hex, 6 or 8 digits), "theme" (theme index plus
+    ## tint), "indexed" (legacy palette index), or "auto". Empty kind
+    ## means no color element was present. Writers prefer the spec and
+    ## fall back to the resolved `Color`, so open-edit re-emits theme
+    ## and indexed colors losslessly instead of baking them to rgb.
+    kind*: string
+    rgb*: string
+    theme*: int
+    indexed*: int
+    tint*: float
 
   XlsxFont* = object
     ## Run font, excelize `Font` parity (`xmlStyles.go:342`) plus the
@@ -101,6 +178,14 @@ type
     color*: Color ## resolved run color (rgb/theme/indexed); invalid
       ## when no `color` element or when unresolvable (e.g. no theme
       ## part, like excelize's empty-string result)
+    colorSpec*: XlsxColorSpec ## raw color as written (writer lossless
+      ## path); empty kind when the source carried no color element
+
+  XlsxGradientStop* = object
+    ## One `gradientFill/stop`: position plus resolved and raw color.
+    position*: float
+    color*: Color ## resolved stop color
+    spec*: XlsxColorSpec ## raw stop color (writer lossless path)
 
   XlsxFill* = object
     ## Cell fill, excelize `Fill` parity (`xmlStyles.go`) with resolved
@@ -109,9 +194,13 @@ type
     kind*: string
     pattern*: string ## `patternType`, e.g. `"solid"`; "" when absent
     fgColor*, bgColor*: Color ## invalid when absent or `auto`
+    fgSpec*, bgSpec*: XlsxColorSpec ## raw fg/bg colors (writer path)
     gradientColors*: seq[Color] ## gradient stops in file order
+    gradientStops*: seq[XlsxGradientStop] ## stops with positions/specs
     gradientType*: string ## e.g. `"path"`; "" when absent
     gradientDegree*: float64 ## 0.0 when absent
+    gradientLeft*, gradientRight*, gradientTop*, gradientBottom*: float64
+      ## gradient geometry attrs, 0.0 when absent
     shading*: int ## gradient variant index (`styleFillVariants`
       ## order), -1 when not a gradient or unmatched
 
@@ -120,6 +209,7 @@ type
     ## the edge carries no style; `color` is invalid when unresolvable.
     style*: string
     color*: Color
+    colorSpec*: XlsxColorSpec ## raw edge color (writer lossless path)
 
   XlsxBorder* = object
     ## Cell border edges plus diagonal/outline flags. Sides default to
@@ -155,6 +245,10 @@ type
     hasAlignment*: bool
     protection*: XlsxProtection
     hasProtection*: bool
+    quotePrefix*: bool
+    hasQuotePrefix*: bool
+    pivotButton*: bool
+    hasPivotButton*: bool
 
   XlsxStyle* = object
     ## Resolved cell style (excelize `GetStyle` shape, Nim-ified): the
@@ -171,6 +265,25 @@ type
     border*: XlsxBorder
     hasAlignment*: bool
     alignment*: XlsxAlignment
+    hasProtection*: bool
+    protection*: XlsxProtection
+
+  XlsxDxf* = object
+    ## One `dxfs/dxf` differential formatting record (excelize
+    ## `xlsxDxf` parity): inline components applied on top of a cell
+    ## style by conditional formatting. A component is present only
+    ## when its `has*` flag is set.
+    hasFont*: bool
+    font*: XlsxFont
+    hasNumFmt*: bool
+    numFmtId*: int
+    numFmtCode*: string
+    hasFill*: bool
+    fill*: XlsxFill
+    hasAlignment*: bool
+    alignment*: XlsxAlignment
+    hasBorder*: bool
+    border*: XlsxBorder
     hasProtection*: bool
     protection*: XlsxProtection
 
@@ -203,6 +316,8 @@ type
     rows*: seq[XlsxRow]
     merges*: seq[XlsxMerge] ## in file order; first listed wins overlaps
     hyperlinks*: seq[XlsxHyperlink] ## in file order
+    conditionalFormats*: seq[XlsxConditionalFormatting] ## in file order
+    dataValidations*: seq[XlsxDataValidation] ## in file order
     cols*: seq[XlsxCol] ## in file order; last matching range wins
     defaultColWidth*: float
     hasDefaultColWidth*: bool
@@ -232,6 +347,7 @@ type
     cellStyleXfs*: seq[XlsxXf] ## `cellStyleXfs/xf` named-style masters
     cellXfs*: seq[XlsxXf] ## `cellXfs/xf` records in file order
     cellStyles*: seq[XlsxNamedStyle] ## `cellStyles/cellStyle` entries
+    dxfs*: seq[XlsxDxf] ## `dxfs/dxf` differential records
     fonts*: seq[XlsxFont] ## `fonts/font` records in file order
     fills*: seq[XlsxFill] ## `fills/fill` records in file order
     borders*: seq[XlsxBorder] ## `borders/border` records in file order

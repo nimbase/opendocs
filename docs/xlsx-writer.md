@@ -156,7 +156,38 @@ hyperlinks incl. rels part, defined names with scopes).
   `setCellFormulaError` (`t="e"`) join `setCellFormulaStr`, and hydration
   preserves the source `t` for str/bool/error cached values.
 
-See `tests/t_xlsx_write.nim` (40/40: W1 cells, W2 extras, W3 styles,
+## W3+ P1 styles depth
+
+- Raw color specs (`XlsxColorSpec` beside the resolved `Color` on
+  fonts, fills, border sides, gradient stops): author with
+  `rgbColorSpec(hex)`, `themeColorSpec(idx, tint)`,
+  `indexedColorSpec(idx)`, `autoColorSpec()`. Writers prefer the spec
+  and fall back to resolved rgb, so theme/indexed/tint/auto colors
+  survive open-edit losslessly. The custom indexed palette
+  (`<colors><indexedColors>`) carries through open-edit too.
+- Gradient authoring: explicit stops (`gradientStops` with positions)
+  or a shading variant (`shading` index plus matching stop colors in
+  `gradientColors`). Invalid combinations fail loudly in `addStyle`.
+- `xf` extras `quotePrefix`/`pivotButton` round-trip (set via
+  `XlsxCellStyle.hasQuotePrefix/quotePrefix/hasPivotButton/pivotButton`).
+- Differential styles and conditional formatting:
+  `newConditionalStyle(doc, style): int` interns a `dxf`;
+  `addConditionalFormat(doc, sheet, range, rules)` attaches
+  `XlsxCfRule`s (cellIs, expression, text, timePeriod, top10,
+  aboveAverage, colorScale, dataBar, iconSet). Rules without
+  `priority` get the next workbook-wide priority; set `dxfId: -1` for
+  colorScale/dataBar/iconSet rules. `unsetConditionalFormat` removes
+  one exact sqref. Readers: `getConditionalFormats`, `styles.dxfs`.
+- Data validation: `addDataValidation(doc, sheet, XlsxDataValidation)`
+  (types whole/decimal/list/date/time/textLength/custom; `formula1`
+  required, `formula2` for between/notBetween). Reader:
+  `getDataValidations`.
+- Row/column styles: `setRowStyle(doc, sheet, lo, hi, idx)` records row
+  `s`/`customFormat` and overwrites existing cells in those rows
+  (excelize parity); `setColStyle(doc, sheet, min, max, idx)` appends a
+  styled `<col>` entry and overwrites existing cells in those columns.
+
+See `tests/t_xlsx_write.nim` (47/47: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
-W3+ P0 gradient/named-style/emit fidelity).
+W3+ P0/P1 fidelity and styles depth).

@@ -18,7 +18,9 @@
 ## (`openXlsxForEdit` hydrating files into the builder with `rawParts`
 ## carry-through minus the calc chain). W3+ P0 adds gradient emit via
 ## shading variants, named-style (`cellStyleXfs`/`cellStyles`) carry,
-## and border/col/protection/formula-kind emit fidelity.
+## and border/col/protection/formula-kind emit fidelity. W3+ P1 adds
+## raw color specs, gradient authoring, dxfs/conditional formatting,
+## data validation, and row/column styles.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -112,7 +114,11 @@ type
     cols*: seq[XlsxCol]
     rowHeights*: Table[int, float] ## explicit height by 1-based row
     rowHidden*: Table[int, bool] ## explicit hidden rows
+    rowStyleIdxs*: Table[int, int] ## row `s` attr by 1-based row
+    rowCustomFormat*: Table[int, bool] ## row `customFormat` by row
     hyperlinks*: seq[XlsxHyperlink]
+    conditionalFormats*: seq[XlsxConditionalFormatting]
+    dataValidations*: seq[XlsxDataValidation]
 
   XlsxWriteOpts* = object
     ## Spill policy for large saves (mirrors `XlsxReadOpts` caps style).
@@ -122,9 +128,10 @@ type
 
   XlsxCellStyle* = object
     ## Style input for `addStyle` (W3). Component types reuse the reader
-    ## model so round-trips compare equal through `getCellStyle`. Only
-    ## pattern fills are supported; gradient fills fail loudly in
-    ## `addStyle` (unmodeled output would silently degrade).
+    ## model so round-trips compare equal through `getCellStyle`.
+    ## Gradient fills validate in `addStyle` (shading variant with
+    ## matching stop colors, or explicit stops); unmodeled output
+    ## fails loudly instead of silently degrading.
     numFmtCode*: string ## "" = General (builtin id 0)
     hasFont*: bool
     font*: XlsxFont
@@ -136,6 +143,10 @@ type
     alignment*: XlsxAlignment
     hasProtection*: bool
     protection*: XlsxProtection
+    hasQuotePrefix*: bool
+    quotePrefix*: bool
+    hasPivotButton*: bool
+    pivotButton*: bool
 
   XlsxDoc* = object
     ## Owned workbook model (DOCX `DocxDocument` analogue).
@@ -157,6 +168,8 @@ type
     styleXfs*: seq[XlsxXf] ## index 0 = default; added styles never dedupe to 0
     styleCellStyleXfs*: seq[XlsxXf] ## named-style masters (open-edit carry)
     styleCellStyles*: seq[XlsxNamedStyle] ## named styles (Normal seeded)
+    styleDxfs*: seq[XlsxDxf] ## differential styles for conditional formats
+    styleIndexedColors*: seq[string] ## custom indexed palette (raw rgb)
     themeRaw*: seq[byte] ## source `xl/theme/theme1.xml` verbatim (W4 fidelity)
     rawParts*: Table[string, seq[byte]] ## unmodeled carry-through (W4)
 
@@ -316,7 +329,9 @@ proc newXlsxDoc*(date1904 = false): XlsxDoc =
   result.sheets.add XlsxWSheet(name: "Sheet1", sheetId: 1,
     cells: initTable[int, XlsxWCell](),
     rowHeights: initTable[int, float](),
-    rowHidden: initTable[int, bool]())
+    rowHidden: initTable[int, bool](),
+    rowStyleIdxs: initTable[int, int](),
+    rowCustomFormat: initTable[int, bool]())
   result.sheetIdx["sheet1"] = 0
   # Blank-template style seeds (excelize `templateStyles` parity): one
   # Calibri-11 font, none + gray125 fills, one empty border, one default
@@ -352,7 +367,9 @@ proc addSheet*(doc: var XlsxDoc, name: string) =
   doc.sheets.add XlsxWSheet(name: name, sheetId: maxId + 1,
     cells: initTable[int, XlsxWCell](),
     rowHeights: initTable[int, float](),
-    rowHidden: initTable[int, bool]())
+    rowHidden: initTable[int, bool](),
+    rowStyleIdxs: initTable[int, int](),
+    rowCustomFormat: initTable[int, bool]())
   doc.sheetIdx[name.toLowerAscii()] = doc.sheets.high
 
 proc internString(doc: var XlsxDoc, value: string): int =
@@ -627,6 +644,38 @@ func colorToHex(c: Color): string =
     let a = max(0, min(255, int(c.a * 255.0 + 0.5)))
     result = toHex(a, 2) & toHex(r, 2) & toHex(g, 2) & toHex(b, 2)
 
+func rgbColorSpec*(rgb: string): XlsxColorSpec =
+  ## Raw rgb color spec (6-digit `RRGGBB` or 8-digit `AARRGGBB`).
+  XlsxColorSpec(kind: "rgb", rgb: rgb)
+
+func themeColorSpec*(theme: int, tint = 0.0): XlsxColorSpec =
+  ## Theme color spec (theme index plus optional tint).
+  XlsxColorSpec(kind: "theme", theme: theme, tint: tint)
+
+func indexedColorSpec*(indexed: int): XlsxColorSpec =
+  ## Legacy indexed-palette color spec.
+  XlsxColorSpec(kind: "indexed", indexed: indexed)
+
+func autoColorSpec*(): XlsxColorSpec =
+  ## Automatic color spec (`auto="1"`).
+  XlsxColorSpec(kind: "auto")
+
+proc checkGradientFill(fl: XlsxFill) =
+  ## Gradient authoring validation shared by `addStyle` and
+  ## `newConditionalStyle`: explicit stops are self-describing;
+  ## shading-variant fills need a known variant with matching stop
+  ## colors. Anything else would emit geometry we cannot reconstruct.
+  if fl.kind != "gradient": return
+  if fl.gradientStops.len > 0: return
+  if fl.shading < 0 or fl.shading >= GradientVariants.len:
+    raise newException(XlsxError,
+      "gradient fill needs a shading variant or explicit stops")
+  let want = GradientVariants[fl.shading][6]
+  if fl.gradientColors.len != want:
+    raise newException(XlsxError,
+      "gradient fill needs " & $want & " stop colors for shading " &
+      "variant " & $fl.shading & ", got " & $fl.gradientColors.len)
+
 proc numFmtIdFor(doc: var XlsxDoc, code: string): int =
   ## Custom codes allocate ids from 164 up, deduped by code string.
   ## Allocation stays above every id already claimed (open-edit sources
@@ -649,9 +698,9 @@ proc addStyle*(doc: var XlsxDoc, s: XlsxCellStyle): int =
   ## nonzero index and formatted views like TRUE/FALSE apply).
   ## Component tables dedupe structurally (including against the seeded
   ## defaults); `cellXfs` records dedupe among appended entries only.
-  ## Gradient fills fail loudly (no emitter).
-  if s.hasFill and s.fill.kind == "gradient":
-    raise newException(XlsxError, "gradient fills are not supported")
+  ## Gradient fills validate via `checkGradientFill`.
+  if s.hasFill:
+    checkGradientFill(s.fill)
   let numFmtId = doc.numFmtIdFor(s.numFmtCode)
   var fontId = -1
   if s.hasFont:
@@ -698,6 +747,12 @@ proc addStyle*(doc: var XlsxDoc, s: XlsxCellStyle): int =
     xf.applyProtection = true
     xf.hasProtection = true
     xf.protection = s.protection
+  if s.hasQuotePrefix:
+    xf.hasQuotePrefix = true
+    xf.quotePrefix = s.quotePrefix
+  if s.hasPivotButton:
+    xf.hasPivotButton = true
+    xf.pivotButton = s.pivotButton
   for i in 1 ..< doc.styleXfs.len:
     if doc.styleXfs[i] == xf: return i
   result = doc.styleXfs.len
@@ -746,6 +801,150 @@ proc setRangeStyle*(doc: var XlsxDoc, sheet, fromRef, toRef: string,
       var cell = doc.sheets[si].cells[key]
       cell.styleIdx = idx
       doc.sheets[si].cells[key] = cell
+
+# ------------------------------------------------------- W3+: CF/DV/row/col
+
+proc newConditionalStyle*(doc: var XlsxDoc, s: XlsxCellStyle): int =
+  ## Intern a differential style (`dxf`) from cell-style components,
+  ## returning its index for `XlsxCfRule.dxfId` (excelize
+  ## `NewConditionalStyle` parity). Components dedupe structurally;
+  ## a number-format code allocates a custom id like `addStyle`.
+  var dxf = XlsxDxf()
+  if s.hasFont:
+    dxf.hasFont = true
+    dxf.font = s.font
+  if s.hasFill:
+    checkGradientFill(s.fill)
+    dxf.hasFill = true
+    dxf.fill = s.fill
+  if s.hasBorder:
+    dxf.hasBorder = true
+    dxf.border = s.border
+  if s.hasAlignment:
+    dxf.hasAlignment = true
+    dxf.alignment = s.alignment
+  if s.hasProtection:
+    dxf.hasProtection = true
+    dxf.protection = s.protection
+  if s.numFmtCode != "":
+    dxf.hasNumFmt = true
+    dxf.numFmtId = doc.numFmtIdFor(s.numFmtCode)
+    dxf.numFmtCode = s.numFmtCode
+  for i, d in doc.styleDxfs:
+    if d == dxf: return i
+  result = doc.styleDxfs.len
+  doc.styleDxfs.add dxf
+
+proc checkSqref(refStr, what: string) =
+  ## Space-separated range list validation (CF/DV `sqref` shape).
+  if refStr == "":
+    raise newException(XlsxError, what & " range is empty")
+  for part in refStr.split(' '):
+    if part == "": continue
+    discard parseMergeBounds(part, what)
+
+proc addConditionalFormat*(doc: var XlsxDoc, sheet, rangeRef: string,
+    rules: seq[XlsxCfRule]) =
+  ## Attach conditional-formatting rules to a range (excelize
+  ## `SetConditionalFormat` parity). Unknown rule types and dangling
+  ## `dxfId`s fail loudly. Rules with `priority <= 0` get the next
+  ## free workbook-wide priority in order.
+  checkSqref(rangeRef, "addConditionalFormat")
+  if rules.len == 0:
+    raise newException(XlsxError, "conditional format needs rules")
+  let idx = doc.sheetIndex(sheet)
+  const knownTypes = ["cellIs", "expression", "text", "timePeriod",
+    "top10", "aboveAverage", "colorScale", "dataBar", "iconSet"]
+  for r in rules:
+    if r.cfType notin knownTypes:
+      raise newException(XlsxError,
+        "unknown conditional format rule type: " & r.cfType)
+    if r.dxfId < -1 or r.dxfId >= doc.styleDxfs.len:
+      raise newException(XlsxError,
+        "conditional format dxfId out of range: " & $r.dxfId)
+  var nextPrio = 1
+  for sh in doc.sheets:
+    for b in sh.conditionalFormats:
+      for r in b.rules:
+        nextPrio = max(nextPrio, r.priority + 1)
+  var stored = rules
+  for r in stored.mitems:
+    if r.priority <= 0: r.priority = nextPrio
+    nextPrio = max(nextPrio, r.priority + 1)
+  doc.sheets[idx].conditionalFormats.add(
+    XlsxConditionalFormatting(sqref: rangeRef, rules: stored))
+
+proc unsetConditionalFormat*(doc: var XlsxDoc, sheet,
+    rangeRef: string): bool =
+  ## Remove every conditional-formatting block for one exact sqref.
+  ## Returns false when nothing matched (no error, like excelize).
+  let idx = doc.sheetIndex(sheet)
+  var kept: seq[XlsxConditionalFormatting] = @[]
+  for b in doc.sheets[idx].conditionalFormats:
+    if b.sqref != rangeRef: kept.add b
+  result = kept.len != doc.sheets[idx].conditionalFormats.len
+  doc.sheets[idx].conditionalFormats = kept
+
+proc addDataValidation*(doc: var XlsxDoc, sheet: string,
+    dv: XlsxDataValidation) =
+  ## Attach one data-validation rule (excelize `AddDataValidation`
+  ## parity). Unknown types, missing `formula1`, and `between` rules
+  ## without `formula2` fail loudly.
+  checkSqref(dv.sqref, "addDataValidation")
+  const knownTypes = ["", "none", "whole", "decimal", "list", "date",
+    "time", "textLength", "custom"]
+  if dv.dvType notin knownTypes:
+    raise newException(XlsxError, "unknown data validation type: " &
+      dv.dvType)
+  if dv.dvType notin ["", "none"] and dv.formula1 == "":
+    raise newException(XlsxError, "data validation needs formula1")
+  if dv.operator in ["between", "notBetween"] and dv.formula2 == "":
+    raise newException(XlsxError,
+      "data validation operator " & dv.operator & " needs formula2")
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].dataValidations.add dv
+
+proc setRowStyle*(doc: var XlsxDoc, sheet: string, startRow,
+    endRow, styleIdx: int) =
+  ## Style whole rows (excelize `SetRowStyle` parity): records the row
+  ## `s`/`customFormat` attrs and overwrites existing cells in those
+  ## rows. Rows without cells still emit styled empty row elements.
+  if styleIdx < 0 or styleIdx >= doc.styleXfs.len:
+    raise newException(XlsxError,
+      "style index out of range: " & $styleIdx)
+  let lo = min(startRow, endRow)
+  let hi = max(startRow, endRow)
+  if lo < 1 or hi > XlsxMaxRows:
+    raise newException(XlsxError,
+      "row range out of range: " & $startRow & "-" & $endRow)
+  let idx = doc.sheetIndex(sheet)
+  for row in lo .. hi:
+    doc.sheets[idx].rowStyleIdxs[row] = styleIdx
+    doc.sheets[idx].rowCustomFormat[row] = true
+  for key, cell in doc.sheets[idx].cells.mpairs:
+    let (_, row) = keyColRow(key)
+    if row >= lo and row <= hi:
+      cell.styleIdx = styleIdx
+
+proc setColStyle*(doc: var XlsxDoc, sheet: string, minCol, maxCol,
+    styleIdx: int) =
+  ## Style whole columns (excelize `SetColStyle` parity): appends a
+  ## `<col>` entry carrying the style (append/last-wins like the W2
+  ## geometry setters) and overwrites existing cells in those columns.
+  if styleIdx < 0 or styleIdx >= doc.styleXfs.len:
+    raise newException(XlsxError,
+      "style index out of range: " & $styleIdx)
+  if minCol < 1 or maxCol < 1 or minCol > XlsxMaxCols or
+      maxCol > XlsxMaxCols or minCol > maxCol:
+    raise newException(XlsxError,
+      "column range out of range: " & $minCol & "-" & $maxCol)
+  let idx = doc.sheetIndex(sheet)
+  doc.sheets[idx].cols.add XlsxCol(min: minCol, max: maxCol,
+    styleIdx: styleIdx, hasStyle: true)
+  for key, cell in doc.sheets[idx].cells.mpairs:
+    let (col, _) = keyColRow(key)
+    if col >= minCol and col <= maxCol:
+      cell.styleIdx = styleIdx
 
 # ------------------------------------------------------------- serialization
 
@@ -812,6 +1011,76 @@ proc writeCell(e: var XlsxEmit, doc: var XlsxDoc, col, row: int,
     e.elemNode("v", cell.errText)
     e.closeTag("c")
 
+proc writeColorElem(e: var XlsxEmit, tag: string, spec: XlsxColorSpec,
+    fallback: Color): bool ## forward (defined with the style writers)
+
+proc writeCfvo(e: var XlsxEmit, v: XlsxCfvo) =
+  var attrs = xlsxAttr("type", v.voType)
+  if v.val != "": attrs.add xlsxAttr("val", v.val)
+  e.emptyTag("cfvo", attrs)
+
+proc writeCfRule(e: var XlsxEmit, rule: XlsxCfRule) =
+  ## One `cfRule` element (reader `parseCfRule` inverse).
+  var attrs = xlsxAttr("type", rule.cfType) &
+    xlsxAttr("priority", $rule.priority)
+  if rule.dxfId >= 0: attrs.add xlsxAttr("dxfId", $rule.dxfId)
+  if rule.stopIfTrue: attrs.add xlsxAttr("stopIfTrue", "1")
+  if rule.operator != "": attrs.add xlsxAttr("operator", rule.operator)
+  if rule.text != "": attrs.add xlsxAttr("text", rule.text)
+  if rule.timePeriod != "":
+    attrs.add xlsxAttr("timePeriod", rule.timePeriod)
+  if rule.hasRank: attrs.add xlsxAttr("rank", $rule.rank)
+  if rule.percent and rule.cfType != "iconSet":
+    attrs.add xlsxAttr("percent", "1")
+  if rule.bottom: attrs.add xlsxAttr("bottom", "1")
+  if rule.aboveAverage: attrs.add xlsxAttr("aboveAverage", "1")
+  if rule.equalAverage: attrs.add xlsxAttr("equalAverage", "1")
+  let hasChild = rule.formulas.len > 0 or
+    rule.cfType in ["colorScale", "dataBar", "iconSet"]
+  if not hasChild:
+    e.emptyTag("cfRule", attrs)
+    return
+  e.openTag("cfRule", attrs)
+  for f in rule.formulas:
+    e.elemNode("formula", f)
+  case rule.cfType
+  of "colorScale":
+    e.openTag("colorScale")
+    for v in rule.cfvos: e.writeCfvo(v)
+    for spec in rule.colors:
+      if not e.writeColorElem("color", spec, Color(valid: false)):
+        e.emptyTag("color")
+    e.closeTag("colorScale")
+  of "dataBar":
+    var dattrs = ""
+    if rule.dataBarMinLength != 0:
+      dattrs.add xlsxAttr("minLength", $rule.dataBarMinLength)
+    if rule.dataBarMaxLength != 0:
+      dattrs.add xlsxAttr("maxLength", $rule.dataBarMaxLength)
+    if rule.hasShowValue:
+      dattrs.add xlsxAttr("showValue", if rule.showValue: "1" else: "0")
+    e.openTag("dataBar", dattrs)
+    for v in rule.cfvos: e.writeCfvo(v)
+    if rule.hasColor:
+      discard e.writeColorElem("color", rule.color, Color(valid: false))
+    if rule.hasNegativeColor:
+      discard e.writeColorElem("negativeColor", rule.negativeColor,
+        Color(valid: false))
+    e.closeTag("dataBar")
+  of "iconSet":
+    var iattrs = ""
+    if rule.iconSet != "": iattrs.add xlsxAttr("iconSet", rule.iconSet)
+    if rule.hasShowValue:
+      iattrs.add xlsxAttr("showValue", if rule.showValue: "1" else: "0")
+    if rule.reverseIcons: iattrs.add xlsxAttr("reverse", "1")
+    if rule.percent: iattrs.add xlsxAttr("percent", "1")
+    e.openTag("iconSet", iattrs)
+    for v in rule.cfvos: e.writeCfvo(v)
+    e.closeTag("iconSet")
+  else:
+    discard
+  e.closeTag("cfRule")
+
 proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   let s = doc.sheets[si]
   e.decl()
@@ -844,6 +1113,7 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
       if c.outlineLevel != 0:
         attrs.add xlsxAttr("outlineLevel", $c.outlineLevel)
       if c.collapsed: attrs.add xlsxAttr("collapsed", "1")
+      if c.hasStyle: attrs.add xlsxAttr("style", $c.styleIdx)
       e.emptyTag("col", attrs)
     e.closeTag("cols")
   e.openTag("sheetData")
@@ -852,6 +1122,8 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
     rowSet[keyColRow(k)[1]] = true
   for r in s.rowHeights.keys: rowSet[r] = true
   for r in s.rowHidden.keys: rowSet[r] = true
+  for r in s.rowStyleIdxs.keys: rowSet[r] = true
+  for r in s.rowCustomFormat.keys: rowSet[r] = true
   var rows: seq[int] = @[]
   for r in rowSet.keys: rows.add r
   rows.sort()
@@ -861,6 +1133,10 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
       attrs.add xlsxAttr("hidden", "1")
     if s.rowHeights.hasKey(row):
       attrs.add xlsxAttr("ht", $s.rowHeights[row])
+    if s.rowStyleIdxs.hasKey(row) and s.rowStyleIdxs[row] > 0:
+      attrs.add xlsxAttr("s", $s.rowStyleIdxs[row])
+    if s.rowCustomFormat.getOrDefault(row, false):
+      attrs.add xlsxAttr("customFormat", "1")
     e.openTag("row", attrs)
     var cellKeys: seq[int] = @[]
     for k in s.cells.keys:
@@ -876,6 +1152,40 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
     for m in s.merges:
       e.emptyTag("mergeCell", xlsxAttr("ref", m.`ref`))
     e.closeTag("mergeCells")
+  if s.conditionalFormats.len > 0:
+    for b in s.conditionalFormats:
+      e.openTag("conditionalFormatting", xlsxAttr("sqref", b.sqref))
+      for r in b.rules:
+        e.writeCfRule(r)
+      e.closeTag("conditionalFormatting")
+  if s.dataValidations.len > 0:
+    e.openTag("dataValidations",
+      xlsxAttr("count", $s.dataValidations.len))
+    for dv in s.dataValidations:
+      var attrs = ""
+      if dv.dvType != "": attrs.add xlsxAttr("type", dv.dvType)
+      if dv.operator != "": attrs.add xlsxAttr("operator", dv.operator)
+      if dv.allowBlank: attrs.add xlsxAttr("allowBlank", "1")
+      if dv.showDropDown: attrs.add xlsxAttr("showDropDown", "1")
+      if dv.showErrorMessage:
+        attrs.add xlsxAttr("showErrorMessage", "1")
+      if dv.showInputMessage:
+        attrs.add xlsxAttr("showInputMessage", "1")
+      if dv.errorStyle != "": attrs.add xlsxAttr("errorStyle", dv.errorStyle)
+      if dv.errorTitle != "": attrs.add xlsxAttr("errorTitle", dv.errorTitle)
+      if dv.error != "": attrs.add xlsxAttr("error", dv.error)
+      if dv.promptTitle != "":
+        attrs.add xlsxAttr("promptTitle", dv.promptTitle)
+      if dv.prompt != "": attrs.add xlsxAttr("prompt", dv.prompt)
+      attrs.add xlsxAttr("sqref", dv.sqref)
+      if dv.formula1 == "" and dv.formula2 == "":
+        e.emptyTag("dataValidation", attrs)
+      else:
+        e.openTag("dataValidation", attrs)
+        if dv.formula1 != "": e.elemNode("formula1", dv.formula1)
+        if dv.formula2 != "": e.elemNode("formula2", dv.formula2)
+        e.closeTag("dataValidation")
+    e.closeTag("dataValidations")
   if s.hyperlinks.len > 0:
     # External links mint `rIdH1...` in first-seen order (same order
     # as the sheet `.rels` writer below, so ids agree).
@@ -933,6 +1243,31 @@ proc writeSharedStringsXml(e: var XlsxEmit, doc: XlsxDoc) =
     e.closeTag("si")
   e.closeTag("sst")
 
+proc writeColorElem(e: var XlsxEmit, tag: string, spec: XlsxColorSpec,
+    fallback: Color): bool =
+  ## Emit one color element: raw spec when present, else the resolved
+  ## fallback as rgb. Returns false when neither exists (caller omits
+  ## or writes an empty element). Unknown kinds fail loudly.
+  if spec.kind != "":
+    case spec.kind
+    of "rgb":
+      e.emptyTag(tag, xlsxAttr("rgb", spec.rgb))
+    of "theme":
+      var attrs = xlsxAttr("theme", $spec.theme)
+      if spec.tint != 0.0: attrs.add xlsxAttr("tint", $spec.tint)
+      e.emptyTag(tag, attrs)
+    of "indexed":
+      e.emptyTag(tag, xlsxAttr("indexed", $spec.indexed))
+    of "auto":
+      e.emptyTag(tag, xlsxAttr("auto", "1"))
+    else:
+      raise newException(XlsxError, "unknown color kind: " & spec.kind)
+    return true
+  if fallback.valid:
+    e.emptyTag(tag, xlsxAttr("rgb", colorToHex(fallback)))
+    return true
+  false
+
 proc writeStyleFont(e: var XlsxEmit, ft: XlsxFont, isDefault: bool) =
   ## One `fonts/font` element (reader `parseStyleFont` inverse). The
   ## seeded default (index 0) keeps the blank-template `<color theme="1"/>`;
@@ -941,8 +1276,8 @@ proc writeStyleFont(e: var XlsxEmit, ft: XlsxFont, isDefault: bool) =
   if ft.size != 0.0: e.emptyTag("sz", xlsxAttr("val", $ft.size))
   if isDefault:
     e.emptyTag("color", xlsxAttr("theme", "1"))
-  elif ft.color.valid:
-    e.emptyTag("color", xlsxAttr("rgb", colorToHex(ft.color)))
+  else:
+    discard e.writeColorElem("color", ft.colorSpec, ft.color)
   if ft.name != "": e.emptyTag("name", xlsxAttr("val", ft.name))
   if ft.hasCharset:
     e.emptyTag("charset", xlsxAttr("val", $ft.charset))
@@ -973,6 +1308,29 @@ proc writeStyleFill(e: var XlsxEmit, fl: XlsxFill) =
   ## at hydrate time).
   e.openTag("fill")
   if fl.kind == "gradient":
+    if fl.gradientStops.len > 0:
+      var gattrs = ""
+      if fl.gradientDegree != 0.0:
+        gattrs.add xlsxAttr("degree", $fl.gradientDegree)
+      if fl.gradientType != "":
+        gattrs.add xlsxAttr("type", fl.gradientType)
+      if fl.gradientLeft != 0.0:
+        gattrs.add xlsxAttr("left", $fl.gradientLeft)
+      if fl.gradientRight != 0.0:
+        gattrs.add xlsxAttr("right", $fl.gradientRight)
+      if fl.gradientTop != 0.0:
+        gattrs.add xlsxAttr("top", $fl.gradientTop)
+      if fl.gradientBottom != 0.0:
+        gattrs.add xlsxAttr("bottom", $fl.gradientBottom)
+      e.openTag("gradientFill", gattrs)
+      for stop in fl.gradientStops:
+        e.openTag("stop", xlsxAttr("position", $stop.position))
+        if not e.writeColorElem("color", stop.spec, stop.color):
+          e.emptyTag("color")
+        e.closeTag("stop")
+      e.closeTag("gradientFill")
+      e.closeTag("fill")
+      return
     if fl.shading < 0 or fl.shading >= GradientVariants.len:
       raise newException(XlsxError,
         "unsupported gradient fill: unmatched shading variant")
@@ -1002,10 +1360,8 @@ proc writeStyleFill(e: var XlsxEmit, fl: XlsxFill) =
   var attrs = xlsxAttr("patternType",
     if fl.pattern != "": fl.pattern else: "none")
   e.openTag("patternFill", attrs)
-  if fl.fgColor.valid:
-    e.emptyTag("fgColor", xlsxAttr("rgb", colorToHex(fl.fgColor)))
-  if fl.bgColor.valid:
-    e.emptyTag("bgColor", xlsxAttr("rgb", colorToHex(fl.bgColor)))
+  discard e.writeColorElem("fgColor", fl.fgSpec, fl.fgColor)
+  discard e.writeColorElem("bgColor", fl.bgSpec, fl.bgColor)
   e.closeTag("patternFill")
   e.closeTag("fill")
 
@@ -1014,8 +1370,7 @@ proc writeBorderSide(e: var XlsxEmit, tag: string, s: XlsxBorderSide) =
     e.emptyTag(tag)
     return
   e.openTag(tag, xlsxAttr("style", s.style))
-  if s.color.valid:
-    e.emptyTag("color", xlsxAttr("rgb", colorToHex(s.color)))
+  discard e.writeColorElem("color", s.colorSpec, s.color)
   e.closeTag(tag)
 
 proc writeStyleBorder(e: var XlsxEmit, b: XlsxBorder) =
@@ -1082,6 +1437,12 @@ proc writeXf(e: var XlsxEmit, xf: XlsxXf) =
   if xf.hasApplyProtection:
     attrs.add xlsxAttr("applyProtection",
       if xf.applyProtection: "1" else: "0")
+  if xf.hasQuotePrefix:
+    attrs.add xlsxAttr("quotePrefix",
+      if xf.quotePrefix: "1" else: "0")
+  if xf.hasPivotButton:
+    attrs.add xlsxAttr("pivotButton",
+      if xf.pivotButton: "1" else: "0")
   if xf.hasAlignment or xf.hasProtection:
     e.openTag("xf", attrs)
     if xf.hasAlignment: e.writeXfAlignment(xf.alignment)
@@ -1089,6 +1450,21 @@ proc writeXf(e: var XlsxEmit, xf: XlsxXf) =
     e.closeTag("xf")
   else:
     e.emptyTag("xf", attrs)
+
+proc writeDxf(e: var XlsxEmit, dxf: XlsxDxf) =
+  ## One `dxfs/dxf` element in excelize `xlsxDxf` child order:
+  ## font, numFmt, fill, alignment, border, protection.
+  e.openTag("dxf")
+  if dxf.hasFont: e.writeStyleFont(dxf.font, false)
+  if dxf.hasNumFmt:
+    e.emptyTag("numFmt",
+      xlsxAttr("numFmtId", $dxf.numFmtId) &
+      xlsxAttr("formatCode", dxf.numFmtCode))
+  if dxf.hasFill: e.writeStyleFill(dxf.fill)
+  if dxf.hasAlignment: e.writeXfAlignment(dxf.alignment)
+  if dxf.hasBorder: e.writeStyleBorder(dxf.border)
+  if dxf.hasProtection: e.writeXfProtection(dxf.protection)
+  e.closeTag("dxf")
 
 proc writeStylesXml(e: var XlsxEmit, doc: XlsxDoc) =
   ## Stylesheet from the builder tables. Style-free saves emit exactly
@@ -1143,6 +1519,18 @@ proc writeStylesXml(e: var XlsxEmit, doc: XlsxDoc) =
         if ns.customBuiltin: "1" else: "0")
     e.emptyTag("cellStyle", attrs)
   e.closeTag("cellStyles")
+  if doc.styleDxfs.len > 0:
+    e.openTag("dxfs", xlsxAttr("count", $doc.styleDxfs.len))
+    for dxf in doc.styleDxfs:
+      e.writeDxf(dxf)
+    e.closeTag("dxfs")
+  if doc.styleIndexedColors.len > 0:
+    e.openTag("colors")
+    e.openTag("indexedColors")
+    for entry in doc.styleIndexedColors:
+      e.emptyTag("rgbColor", xlsxAttr("rgb", entry))
+    e.closeTag("indexedColors")
+    e.closeTag("colors")
   e.closeTag("styleSheet")
 
 proc writeThemeXml(e: var XlsxEmit) =
@@ -1706,6 +2094,8 @@ proc openXlsxForEditBytes*(data: seq[byte],
     result.styleBorders = f.styles.borders
     if result.styleBorders.len == 0:
       result.styleBorders.add XlsxBorder()
+    result.styleDxfs = f.styles.dxfs
+    result.styleIndexedColors = f.styles.indexedColors
     # Custom formats: builtin codes remap to their builtin id,
     # duplicate codes collapse to one id (xf records remapped below),
     # claimed ids stay stable when free, collisions allocate above max.
@@ -1764,7 +2154,9 @@ proc openXlsxForEditBytes*(data: seq[byte],
         sheetId: f.sheetIds.getOrDefault(name),
         cells: initTable[int, XlsxWCell](),
         rowHeights: initTable[int, float](),
-        rowHidden: initTable[int, bool]())
+        rowHidden: initTable[int, bool](),
+        rowStyleIdxs: initTable[int, int](),
+        rowCustomFormat: initTable[int, bool]())
       result.sheetIdx[name.toLowerAscii()] = result.sheets.high
     for name in f.sheetOrder:
       let s = f.getSheet(name)
@@ -1775,12 +2167,22 @@ proc openXlsxForEditBytes*(data: seq[byte],
         if r.hidden:
           result.sheets[result.sheetIdx[name.toLowerAscii()]].rowHidden[
             r.r] = true
+        if r.styleIdx >= 0:
+          result.sheets[result.sheetIdx[name.toLowerAscii()]].rowStyleIdxs[
+            r.r] = r.styleIdx
+        if r.customFormat:
+          result.sheets[result.sheetIdx[name.toLowerAscii()]].rowCustomFormat[
+            r.r] = true
       for c in s.cols:
         result.sheets[result.sheetIdx[name.toLowerAscii()]].cols.add c
       for m in s.merges:
         result.sheets[result.sheetIdx[name.toLowerAscii()]].merges.add m
       for h in s.hyperlinks:
         result.sheets[result.sheetIdx[name.toLowerAscii()]].hyperlinks.add h
+      for b in s.conditionalFormats:
+        result.sheets[result.sheetIdx[name.toLowerAscii()]].conditionalFormats.add b
+      for dv in s.dataValidations:
+        result.sheets[result.sheetIdx[name.toLowerAscii()]].dataValidations.add dv
       for row in s.rows:
         for c in row.cells:
           result.hydrateCell(f, name, c)

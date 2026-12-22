@@ -537,6 +537,236 @@ suite "xlsx writer W3+ P0 fidelity":
     check f.getCellType("Sheet1", "A2") == ctyBool
     check f.getCellValue("Sheet1", "A3") == "x"
 
+suite "xlsx writer W3+ P1 styles depth":
+  test "theme/indexed/auto color specs round-trip":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "x")
+    let idx = doc.addStyle(XlsxCellStyle(
+      hasFont: true,
+      font: XlsxFont(name: "Arial", size: 14.0, italic: true,
+        underline: "single", colorSpec: themeColorSpec(4, -0.5)),
+      hasFill: true,
+      fill: XlsxFill(kind: "pattern", pattern: "solid",
+        fgSpec: indexedColorSpec(10), bgSpec: autoColorSpec())))
+    doc.setCellStyle("Sheet1", "A1", idx)
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let styles = bytesToStr(arch.readEntry("xl/styles.xml"))
+    check "theme=\"4\"" in styles
+    check "tint=\"-0.5\"" in styles
+    check "indexed=\"10\"" in styles
+    check "auto=\"1\"" in styles
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let st = f.getCellStyle("Sheet1", "A1")
+    check st.hasFont
+    check st.font.colorSpec.kind == "theme"
+    check st.font.colorSpec.theme == 4
+    check st.font.colorSpec.tint == -0.5
+    let fc = st.font.color.toRgb()
+    check (fc.r, fc.g, fc.b) == (0x20, 0x38, 0x64) # accent1 at tint -0.5
+    check st.hasFill
+    check st.fill.fgSpec.kind == "indexed"
+    check st.fill.fgSpec.indexed == 10
+    let fg = st.fill.fgColor.toRgb()
+    check (fg.r, fg.g, fg.b) == (255, 0, 0) # default palette index 10
+    check st.fill.bgSpec.kind == "auto"
+    check not st.fill.bgColor.valid
+
+  test "gradient authoring by stops and by shading variant":
+    let red = Color(r: 1.0, g: 0.0, b: 0.0, a: 1.0, format: cfHex,
+      valid: true)
+    let green = Color(r: 0.0, g: 1.0, b: 0.0, a: 1.0, format: cfHex,
+      valid: true)
+    let blue = Color(r: 0.0, g: 0.0, b: 1.0, a: 1.0, format: cfHex,
+      valid: true)
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "stops")
+    doc.setCellStr("Sheet1", "B1", "shading")
+    let byStops = doc.addStyle(XlsxCellStyle(hasFill: true,
+      fill: XlsxFill(kind: "gradient", gradientDegree: 90.0,
+        gradientStops: @[
+          XlsxGradientStop(position: 0.0, color: red,
+            spec: rgbColorSpec("FFFF0000")),
+          XlsxGradientStop(position: 1.0, color: blue,
+            spec: rgbColorSpec("FF0000FF"))])))
+    doc.setCellStyle("Sheet1", "A1", byStops)
+    let byShading = doc.addStyle(XlsxCellStyle(hasFill: true,
+      fill: XlsxFill(kind: "gradient", shading: 4,
+        gradientColors: @[red, green])))
+    doc.setCellStyle("Sheet1", "B1", byShading)
+    expect XlsxError: # one stop for a two-stop variant
+      discard doc.addStyle(XlsxCellStyle(hasFill: true,
+        fill: XlsxFill(kind: "gradient", shading: 0,
+          gradientColors: @[red])))
+    expect XlsxError: # no stops and no variant
+      discard doc.addStyle(XlsxCellStyle(hasFill: true,
+        fill: XlsxFill(kind: "gradient", shading: -1)))
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let fl = f.getCellStyle("Sheet1", "A1").fill
+    check fl.kind == "gradient"
+    check fl.gradientStops.len == 2
+    check fl.gradientStops[1].position == 1.0
+    check fl.shading == 0
+    let fl2 = f.getCellStyle("Sheet1", "B1").fill
+    check fl2.kind == "gradient"
+    check fl2.gradientDegree == 180.0
+    check fl2.shading == 4
+
+  test "indexed palette carries through open-edit":
+    var doc = openXlsxForEdit("tests/fixtures/xlsx/styles_full.xlsx")
+    check doc.styleIndexedColors.len == 13
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    check "indexedColors" in bytesToStr(arch.readEntry("xl/styles.xml"))
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.styles.indexedColors.len == 13
+    check f.styles.indexedColors[10] == "FFABCDEF"
+
+  test "quotePrefix and pivotButton round-trip":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "x")
+    let idx = doc.addStyle(XlsxCellStyle(hasQuotePrefix: true,
+      quotePrefix: true, hasPivotButton: true, pivotButton: false))
+    doc.setCellStyle("Sheet1", "A1", idx)
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let styles = bytesToStr(arch.readEntry("xl/styles.xml"))
+    check "quotePrefix=\"1\"" in styles
+    check "pivotButton=\"0\"" in styles
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.styles.cellXfs[1].hasQuotePrefix
+    check f.styles.cellXfs[1].quotePrefix
+    check f.styles.cellXfs[1].hasPivotButton
+    check not f.styles.cellXfs[1].pivotButton
+
+  test "conditional formatting authoring, dedupe, carry":
+    let red = Color(r: 1.0, g: 0.0, b: 0.0, a: 1.0, format: cfHex,
+      valid: true)
+    var doc = newXlsxDoc()
+    doc.setCellNum("Sheet1", "A1", 10.0)
+    let dxf = doc.newConditionalStyle(XlsxCellStyle(
+      hasFont: true, font: XlsxFont(name: "Calibri", size: 11.0, bold: true),
+      hasFill: true,
+      fill: XlsxFill(kind: "pattern", pattern: "solid", fgColor: red)))
+    check dxf == 0
+    check doc.newConditionalStyle(XlsxCellStyle(
+      hasFont: true, font: XlsxFont(name: "Calibri", size: 11.0, bold: true),
+      hasFill: true,
+      fill: XlsxFill(kind: "pattern", pattern: "solid",
+        fgColor: red))) == 0 # structural dedupe
+    doc.addConditionalFormat("Sheet1", "A1:A10", @[
+      XlsxCfRule(cfType: "cellIs", dxfId: dxf, operator: "greaterThan",
+        formulas: @["5"])])
+    check doc.sheets[0].conditionalFormats[0].rules[0].priority == 1
+    doc.addConditionalFormat("Sheet1", "B1", @[
+      XlsxCfRule(cfType: "expression", dxfId: dxf,
+        formulas: @["A1>5"])])
+    doc.addConditionalFormat("Sheet1", "C1:C3", @[
+      XlsxCfRule(cfType: "colorScale", dxfId: -1,
+        cfvos: @[XlsxCfvo(voType: "min"), XlsxCfvo(voType: "max")],
+        colors: @[rgbColorSpec("FF63BE7B"), rgbColorSpec("FFF8696B")])])
+    check doc.sheets[0].conditionalFormats[1].rules[0].priority == 2
+    check doc.unsetConditionalFormat("Sheet1", "B1")
+    check not doc.unsetConditionalFormat("Sheet1", "B1")
+    expect XlsxError:
+      doc.addConditionalFormat("Sheet1", "A1", @[
+        XlsxCfRule(cfType: "bogus")])
+    expect XlsxError:
+      doc.addConditionalFormat("Sheet1", "A1", @[
+        XlsxCfRule(cfType: "cellIs", dxfId: 99, formulas: @["1"])])
+    expect XlsxError:
+      doc.addConditionalFormat("Sheet1", "A1", @[])
+    let img = doc.saveXlsxBytes()
+    # CF and dxfs survive a second open-edit round trip.
+    var ed = openXlsxForEditBytes(img)
+    let f = openXlsxBytes(ed.saveXlsxBytes())
+    defer: f.closeXlsx()
+    let cfs = f.getConditionalFormats("Sheet1")
+    check cfs.len == 2
+    check cfs[0].sqref == "A1:A10"
+    check cfs[0].rules[0].cfType == "cellIs"
+    check cfs[0].rules[0].operator == "greaterThan"
+    check cfs[0].rules[0].formulas == @["5"]
+    check cfs[0].rules[0].dxfId == 0
+    check cfs[0].rules[0].priority == 1
+    check f.styles.dxfs.len == 1
+    check f.styles.dxfs[0].hasFill
+    check f.styles.dxfs[0].fill.pattern == "solid"
+    check f.styles.dxfs[0].hasFont and f.styles.dxfs[0].font.bold
+    check cfs[1].rules[0].cfType == "colorScale"
+    check cfs[1].rules[0].cfvos.len == 2
+    check cfs[1].rules[0].colors[0].kind == "rgb"
+    check cfs[1].rules[0].colors[0].rgb == "FF63BE7B"
+
+  test "data validation authoring and validation errors":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "B1", "open")
+    doc.addDataValidation("Sheet1", XlsxDataValidation(
+      sqref: "B1:B5", dvType: "list", allowBlank: true,
+      showDropDown: true, showErrorMessage: true, errorStyle: "error",
+      errorTitle: "Pick", error: "Choose one", promptTitle: "List",
+      prompt: "Pick a value", formula1: "\"open,closed\""))
+    doc.addDataValidation("Sheet1", XlsxDataValidation(
+      sqref: "C1:C5", dvType: "whole", operator: "between",
+      formula1: "1", formula2: "10"))
+    expect XlsxError:
+      doc.addDataValidation("Sheet1", XlsxDataValidation(
+        sqref: "A1", dvType: "bogus", formula1: "1"))
+    expect XlsxError: # list without formula1
+      doc.addDataValidation("Sheet1", XlsxDataValidation(
+        sqref: "A1", dvType: "list"))
+    expect XlsxError: # between without formula2
+      doc.addDataValidation("Sheet1", XlsxDataValidation(
+        sqref: "A1", dvType: "whole", operator: "between", formula1: "1"))
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let dvs = f.getDataValidations("Sheet1")
+    check dvs.len == 2
+    check dvs[0].dvType == "list"
+    check dvs[0].formula1 == "\"open,closed\""
+    check dvs[0].allowBlank and dvs[0].showDropDown
+    check dvs[0].errorTitle == "Pick"
+    check dvs[1].operator == "between"
+    check dvs[1].formula2 == "10"
+
+  test "row and column styles apply to rows, cols, existing cells":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "a")
+    doc.setCellStr("Sheet1", "B2", "b")
+    doc.setCellStr("Sheet1", "C3", "c")
+    let idx = doc.addStyle(XlsxCellStyle(numFmtCode: "0.00"))
+    doc.setRowStyle("Sheet1", 1, 2, idx)
+    # Excelize parity: existing cells in styled rows take the style
+    # (asserted through the reader below).
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getCellStyleIdx("Sheet1", "A1") == idx
+    check f.getCellStyleIdx("Sheet1", "B2") == idx
+    check f.getCellStyleIdx("Sheet1", "C3") == 0
+    let sheet = f.getSheet("Sheet1")
+    check sheet.rows[0].styleIdx == idx
+    check sheet.rows[0].customFormat
+    doc.setColStyle("Sheet1", 3, 3, idx)
+    let img2 = doc.saveXlsxBytes()
+    let g = openXlsxBytes(img2)
+    defer: g.closeXlsx()
+    check g.getCellStyleIdx("Sheet1", "C3") == idx
+    var colOk = false
+    for c in g.getSheet("Sheet1").cols:
+      if c.hasStyle and c.styleIdx == idx: colOk = true
+    check colOk
+    expect XlsxError:
+      doc.setRowStyle("Sheet1", 1, 2, 99)
+    expect XlsxError:
+      doc.setColStyle("Sheet1", 3, 2, idx)
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

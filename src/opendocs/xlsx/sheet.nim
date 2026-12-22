@@ -136,12 +136,17 @@ proc parseCol(colNode: XmlNode, part: string): XlsxCol =
   if hasOutline and (outline < 0 or outline > 7):
     raise newException(XlsxError, "bad outlineLevel in " & part & ": " &
       $outline)
+  let (hasStyleVal, styleVal) =
+    try: optIntAttr(colNode, "style")
+    except ValueError as e:
+      raise newException(XlsxError, e.msg & " in " & part)
   XlsxCol(min: min, max: max, width: width, hasWidth: hasWidth,
     hidden: boolAttr(colNode, "hidden"),
     bestFit: boolAttr(colNode, "bestFit"),
     customWidth: boolAttr(colNode, "customWidth"),
     outlineLevel: if hasOutline: outline else: 0,
-    collapsed: boolAttr(colNode, "collapsed"))
+    collapsed: boolAttr(colNode, "collapsed"),
+    styleIdx: styleVal, hasStyle: hasStyleVal)
 
 proc parseSheetFormatPr(formatNode: XmlNode, part: string): tuple[
     hasDefaultWidth: bool, defaultWidth: float, hasBaseWidth: bool,
@@ -177,6 +182,89 @@ proc hyperlinkTarget(f: XlsxFile, part, rid: string): string =
       return ""
   ""
 
+proc parseCfvos(n: XmlNode): seq[XlsxCfvo] =
+  ## `cfvo` threshold children of a colorScale/dataBar/iconSet node.
+  for cv in childElemsL(n, "cfvo"):
+    result.add XlsxCfvo(voType: optAttr(cv, "type"),
+      val: optAttr(cv, "val"))
+
+proc parseCfRule(f: XlsxFile, n: XmlNode): XlsxCfRule =
+  ## One `cfRule` element (excelize `xlsxCfRule` parity). Unknown rule
+  ## types keep the generic fields; type-specific children parse for
+  ## colorScale/dataBar/iconSet.
+  result.cfType = optAttr(n, "type")
+  result.priority = intAttr(n, "priority", 0)
+  result.dxfId = optId(n, "dxfId")
+  result.stopIfTrue = boolAttr(n, "stopIfTrue")
+  result.aboveAverage = boolAttr(n, "aboveAverage")
+  result.percent = boolAttr(n, "percent")
+  result.bottom = boolAttr(n, "bottom")
+  result.equalAverage = boolAttr(n, "equalAverage")
+  result.operator = optAttr(n, "operator")
+  result.text = optAttr(n, "text")
+  result.timePeriod = optAttr(n, "timePeriod")
+  let rankS = optAttr(n, "rank")
+  if rankS != "":
+    result.hasRank = true
+    try: result.rank = parseInt(rankS)
+    except ValueError:
+      raise newException(XlsxError, "bad cfRule rank: " & rankS)
+  for fn in childElemsL(n, "formula"):
+    result.formulas.add childText(fn)
+  let cs = firstChildL(n, "colorScale")
+  if cs != nil:
+    result.cfvos = parseCfvos(cs)
+    for c in childElemsL(cs, "color"):
+      result.colors.add parseColorSpec(c)
+  let db = firstChildL(n, "dataBar")
+  if db != nil:
+    result.cfvos = parseCfvos(db)
+    result.dataBarMinLength = intAttr(db, "minLength", 0)
+    result.dataBarMaxLength = intAttr(db, "maxLength", 0)
+    let cn = firstChildL(db, "color")
+    if cn != nil:
+      result.hasColor = true
+      result.color = parseColorSpec(cn)
+    let nc = firstChildL(db, "negativeColor")
+    if nc != nil:
+      result.hasNegativeColor = true
+      result.negativeColor = parseColorSpec(nc)
+    let sv = optAttr(db, "showValue")
+    if sv != "":
+      result.hasShowValue = true
+      result.showValue = sv in ["1", "true", "on"]
+  let ic = firstChildL(n, "iconSet")
+  if ic != nil:
+    result.iconSet = optAttr(ic, "iconSet")
+    result.cfvos = parseCfvos(ic)
+    result.reverseIcons = boolAttr(ic, "reverse")
+    let pct = optAttr(ic, "percent")
+    if pct != "":
+      result.percent = pct in ["1", "true", "on"]
+    let sv = optAttr(ic, "showValue")
+    if sv != "":
+      result.hasShowValue = true
+      result.showValue = sv in ["1", "true", "on"]
+
+proc parseDataValidation(n: XmlNode): XlsxDataValidation =
+  ## One `dataValidation` element (excelize `xlsxDataValidation`).
+  result.sqref = optAttr(n, "sqref")
+  result.dvType = optAttr(n, "type")
+  result.operator = optAttr(n, "operator")
+  result.allowBlank = boolAttr(n, "allowBlank")
+  result.showDropDown = boolAttr(n, "showDropDown")
+  result.showErrorMessage = boolAttr(n, "showErrorMessage")
+  result.showInputMessage = boolAttr(n, "showInputMessage")
+  result.errorStyle = optAttr(n, "errorStyle")
+  result.errorTitle = optAttr(n, "errorTitle")
+  result.error = optAttr(n, "error")
+  result.promptTitle = optAttr(n, "promptTitle")
+  result.prompt = optAttr(n, "prompt")
+  let f1 = firstChildL(n, "formula1")
+  if f1 != nil: result.formula1 = childText(f1)
+  let f2 = firstChildL(n, "formula2")
+  if f2 != nil: result.formula2 = childText(f2)
+
 proc parseSheet(f: XlsxFile, name: string): XlsxSheet =
   ## Parse and cache one sheet. Chartsheets (non-`worksheet` roots) fail
   ## loudly; chartsheet support is a later phase.
@@ -204,7 +292,9 @@ proc parseSheet(f: XlsxFile, name: string): XlsxSheet =
         raise newException(XlsxError, "row out of range in sheet")
       posRow = rn
       var row = XlsxRow(r: rn, hidden: boolAttr(rNode, "hidden"),
-        height: floatAttr(rNode, "ht", -1.0))
+        height: floatAttr(rNode, "ht", -1.0),
+        styleIdx: intAttr(rNode, "s", -1),
+        customFormat: boolAttr(rNode, "customFormat"))
       var posCol = 0
       for cNode in childElemsL(rNode, "c"):
         posCol += 1
@@ -253,6 +343,19 @@ proc parseSheet(f: XlsxFile, name: string): XlsxSheet =
         location: optAttr(linkNode, "location"),
         display: optAttr(linkNode, "display"),
         tooltip: optAttr(linkNode, "tooltip"))
+  for cfNode in childElemsL(root, "conditionalFormatting"):
+    let sqref = optAttr(cfNode, "sqref")
+    if sqref == "":
+      raise newException(XlsxError,
+        "conditional formatting without sqref in " & part)
+    var cfBlock = XlsxConditionalFormatting(sqref: sqref)
+    for ruleNode in childElemsL(cfNode, "cfRule"):
+      cfBlock.rules.add parseCfRule(f, ruleNode)
+    result.conditionalFormats.add cfBlock
+  let dvsNode = firstChildL(root, "dataValidations")
+  if dvsNode != nil:
+    for dvNode in childElemsL(dvsNode, "dataValidation"):
+      result.dataValidations.add parseDataValidation(dvNode)
 
 proc getSheet*(f: XlsxFile, name: string): XlsxSheet =
   ## Parsed sheet by (any-case) name, cached after first parse.
@@ -387,6 +490,16 @@ proc getCellHyperlink*(f: XlsxFile, sheet, cellRef: string): tuple[
   for link in s.hyperlinks:
     if hyperlinkCovers(link, col, row, s.part): return (true, link)
   (false, XlsxHyperlink())
+
+proc getConditionalFormats*(f: XlsxFile,
+    sheet: string): seq[XlsxConditionalFormatting] =
+  ## Conditional formatting blocks in file order.
+  getSheet(f, sheet).conditionalFormats
+
+proc getDataValidations*(f: XlsxFile,
+    sheet: string): seq[XlsxDataValidation] =
+  ## Data validation rules in file order.
+  getSheet(f, sheet).dataValidations
 
 proc resolveRaw*(f: XlsxFile, c: Cell): string =
   ## Phase A value resolution (excelize `getValueFrom`, raw branch):

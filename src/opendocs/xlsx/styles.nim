@@ -181,6 +181,32 @@ proc resolveColor(f: XlsxFile, n: XmlNode): Color =
   result = Color(r: float(r) / 255.0, g: float(g) / 255.0, b: float(b) / 255.0,
     a: alpha, format: cfHex, valid: true)
 
+proc parseColorSpec(n: XmlNode): XlsxColorSpec =
+  ## Raw color element to spec (writer lossless path). Attribute
+  ## precedence mirrors `resolveColor`: theme, then rgb, then indexed,
+  ## then auto. Malformed theme/indexed values raise loudly, like
+  ## the resolver.
+  if n == nil: return
+  let themeS = optAttr(n, "theme")
+  let rgb = optAttr(n, "rgb")
+  let indexedS = optAttr(n, "indexed")
+  if themeS != "":
+    result.kind = "theme"
+    try: result.theme = parseInt(themeS)
+    except ValueError:
+      raise newException(XlsxError, "bad theme color index: " & themeS)
+  elif rgb != "":
+    result.kind = "rgb"
+    result.rgb = rgb
+  elif indexedS != "":
+    result.kind = "indexed"
+    try: result.indexed = parseInt(indexedS)
+    except ValueError:
+      raise newException(XlsxError, "bad indexed color: " & indexedS)
+  elif optAttr(n, "auto") in ["1", "true", "on"]:
+    result.kind = "auto"
+  result.tint = floatAttr(n, "tint", 0.0)
+
 # ------------------------------------------------- style records
 
 proc styleBool(n: XmlNode, local: string): bool =
@@ -228,7 +254,9 @@ proc parseStyleFont(f: XlsxFile, fn: XmlNode): XlsxFont =
     except ValueError:
       raise newException(XlsxError,
         "bad family in styles: " & optAttr(fam, "val"))
-  result.color = resolveColor(f, firstChildL(fn, "color"))
+  let colorNode = firstChildL(fn, "color")
+  result.color = resolveColor(f, colorNode)
+  result.colorSpec = parseColorSpec(colorNode)
 
 proc parseFillColor(f: XlsxFile, n: XmlNode): Color =
   ## Fill `fgColor`/`bgColor`: `auto` means absent (excelize checks
@@ -274,8 +302,12 @@ proc parseStyleFill(f: XlsxFile, fn: XmlNode): XlsxFill =
   if pf != nil:
     result.kind = "pattern"
     result.pattern = optAttr(pf, "patternType")
-    result.fgColor = parseFillColor(f, firstChildL(pf, "fgColor"))
-    result.bgColor = parseFillColor(f, firstChildL(pf, "bgColor"))
+    let fgNode = firstChildL(pf, "fgColor")
+    let bgNode = firstChildL(pf, "bgColor")
+    result.fgColor = parseFillColor(f, fgNode)
+    result.fgSpec = parseColorSpec(fgNode)
+    result.bgColor = parseFillColor(f, bgNode)
+    result.bgSpec = parseColorSpec(bgNode)
     return
   let gf = firstChildL(fn, "gradientFill")
   if gf == nil: return
@@ -286,8 +318,17 @@ proc parseStyleFill(f: XlsxFile, fn: XmlNode): XlsxFill =
   let left = floatAttr(gf, "left", 0.0)
   let right = floatAttr(gf, "right", 0.0)
   let top = floatAttr(gf, "top", 0.0)
+  result.gradientBottom = bottom
+  result.gradientLeft = left
+  result.gradientRight = right
+  result.gradientTop = top
   for stop in childElemsL(gf, "stop"):
-    result.gradientColors.add resolveColor(f, firstChildL(stop, "color"))
+    let colorNode = firstChildL(stop, "color")
+    let resolved = resolveColor(f, colorNode)
+    result.gradientColors.add resolved
+    result.gradientStops.add XlsxGradientStop(
+      position: floatAttr(stop, "position", 0.0), color: resolved,
+      spec: parseColorSpec(colorNode))
   result.shading = gradientShading(result.gradientDegree, left, right,
     top, bottom, result.gradientType, result.gradientColors.len)
 
@@ -295,8 +336,10 @@ proc parseBorderSide(f: XlsxFile, n: XmlNode): XlsxBorderSide =
   ## One border edge (excelize `extractBorders` inner closure): recorded
   ## only with a non-empty style upstream; color resolves when present.
   if n == nil: return XlsxBorderSide()
+  let colorNode = firstChildL(n, "color")
   XlsxBorderSide(style: optAttr(n, "style"),
-    color: resolveColor(f, firstChildL(n, "color")))
+    color: resolveColor(f, colorNode),
+    colorSpec: parseColorSpec(colorNode))
 
 proc parseStyleBorder(f: XlsxFile, bn: XmlNode): XlsxBorder =
   ## One `borders/border` element (excelize `extractBorders`).
@@ -384,6 +427,14 @@ proc parseXf(x: XmlNode): XlsxXf =
   let (hasP, p) = parseXfProtection(x)
   result.hasProtection = hasP
   result.protection = p
+  let qp = optAttr(x, "quotePrefix")
+  if qp != "":
+    result.hasQuotePrefix = true
+    result.quotePrefix = qp in ["1", "true", "on"]
+  let pb = optAttr(x, "pivotButton")
+  if pb != "":
+    result.hasPivotButton = true
+    result.pivotButton = pb in ["1", "true", "on"]
 
 proc parseNamedStyle(n: XmlNode): XlsxNamedStyle =
   ## One `cellStyles/cellStyle` named-style entry. Optional attributes
@@ -410,6 +461,33 @@ proc parseNamedStyle(n: XmlNode): XlsxNamedStyle =
   if custom != "":
     result.hasCustomBuiltin = true
     result.customBuiltin = custom in ["1", "true", "on"]
+
+proc parseDxf(f: XlsxFile, n: XmlNode): XlsxDxf =
+  ## One `dxfs/dxf` differential record: inline font/numFmt/fill/
+  ## alignment/border/protection components (excelize `xlsxDxf`).
+  let fontNode = firstChildL(n, "font")
+  if fontNode != nil:
+    result.hasFont = true
+    result.font = parseStyleFont(f, fontNode)
+  let nf = firstChildL(n, "numFmt")
+  if nf != nil:
+    result.hasNumFmt = true
+    result.numFmtId = intAttr(nf, "numFmtId", 0)
+    result.numFmtCode = optAttr(nf, "formatCode")
+  let fillNode = firstChildL(n, "fill")
+  if fillNode != nil:
+    result.hasFill = true
+    result.fill = parseStyleFill(f, fillNode)
+  let (hasA, a) = parseXfAlignment(n)
+  result.hasAlignment = hasA
+  result.alignment = a
+  let borderNode = firstChildL(n, "border")
+  if borderNode != nil:
+    result.hasBorder = true
+    result.border = parseStyleBorder(f, borderNode)
+  let (hasP, p) = parseXfProtection(n)
+  result.hasProtection = hasP
+  result.protection = p
 
 # ------------------------------------------------------------------ load
 
@@ -460,6 +538,10 @@ proc loadStyles*(f: XlsxFile) =
   if named != nil:
     for n in childElemsL(named, "cellStyle"):
       f.styles.cellStyles.add parseNamedStyle(n)
+  let dxfs = firstChildL(root, "dxfs")
+  if dxfs != nil:
+    for d in childElemsL(dxfs, "dxf"):
+      f.styles.dxfs.add parseDxf(f, d)
 
 proc numFmtIdFor*(st: XlsxStylesheet, styleIdx: int): int =
   ## Number-format id for a cell style index, or -1 for the raw-value

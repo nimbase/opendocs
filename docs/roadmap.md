@@ -35,6 +35,7 @@ Todo:
 - XLSX writer W3 done (cell styles, builtin + custom number formats, theme part)
 - XLSX writer W4 done (open-edit with carry-through minus calc chain)
 - XLSX writer W3+ P0 done (gradient fills, named styles, emit fidelity fixes)
+- XLSX writer W3+ P1 done (color specs, gradient authoring, dxfs/CF/DV, row/col styles)
 - [x] XLSX Phase D (read-only OLE for `vbaProject.bin`: ole2 reader, VBA listing, extension consistency)
 - [ ] OLE decryption (password-protected workbooks raise a distinct error; ECMA-376 decrypt deferred)
 - PPTX read + write
