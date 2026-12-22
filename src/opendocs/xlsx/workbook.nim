@@ -208,6 +208,38 @@ proc loadWorkbook(f: XlsxFile) =
     if rid != "" and relTargets.hasKey(rid):
       f.sheetParts[name] = relTargets[rid]
     # else: chartsheet/dialogsheet or dangling ref; getters report it.
+  f.conformance = optAttr(root, "conformance")
+  let fgNode = firstChildL(root, "functionGroups")
+  f.hasFunctionGroups = fgNode != nil
+  if fgNode != nil:
+    f.functionGroupsCount = wbInt(fgNode, "builtInGroupCount").val
+    for gn in childElemsL(fgNode, "functionGroup"):
+      f.functionGroups.add XlsxFunctionGroup(name: optAttr(gn, "name"))
+  let erNode = firstChildL(root, "externalReferences")
+  f.hasExternalReferences = erNode != nil
+  if erNode != nil:
+    for en in childElemsL(erNode, "externalReference"):
+      f.externalReferences.add optAttr(en, "r:id")
+  let pcNode = firstChildL(root, "pivotCaches")
+  f.hasPivotCaches = pcNode != nil
+  if pcNode != nil:
+    for pn in childElemsL(pcNode, "pivotCache"):
+      f.pivotCaches.add XlsxPivotCache(
+        cacheId: wbInt(pn, "cacheId").val, rid: optAttr(pn, "r:id"))
+  let frNode = firstChildL(root, "fileRecoveryPr")
+  f.hasFileRecoveryPr = frNode != nil
+  if frNode != nil:
+    f.fileRecoveryPr.autoRecover = boolAttr(frNode, "autoRecover")
+    f.fileRecoveryPr.crashSave = boolAttr(frNode, "crashSave")
+    f.fileRecoveryPr.dataExtractLoad = boolAttr(frNode, "dataExtractLoad")
+    f.fileRecoveryPr.repairLoad = boolAttr(frNode, "repairLoad")
+  for slot in ["fileSharing", "AlternateContent", "oleSize",
+      "customWorkbookViews", "smartTagPr", "smartTagTypes",
+      "webPublishing", "webPublishObjects", "extLst"]:
+    let slotNode = firstChildL(root, slot)
+    if slotNode != nil:
+      f.preservedWorkbook.add XlsxPreservedElement(tag: slot,
+        xml: toXml(slotNode))
   let names = firstChildL(root, "definedNames")
   if names != nil:
     for dn in childElemsL(names, "definedName"):
@@ -232,6 +264,84 @@ proc loadWorkbook(f: XlsxFile) =
       f.definedNames.add XlsxDefinedName(name: name, refersTo: refersTo,
         scope: scope, hidden: boolAttr(dn, "hidden"),
         comment: optAttr(dn, "comment"))
+
+proc relOwnerPart(name: string): tuple[ok: bool, owner: string] =
+  ## `_rels/.rels` -> root owner ""; `a/_rels/b.xml.rels` -> `a/b.xml`.
+  if name == "_rels/.rels": return (true, "")
+  let slash = name.rfind("/_rels/")
+  if slash < 0: return (false, "")
+  let dir = name[0 ..< slash]
+  let file = name[slash + 7 ..< name.len - 5]
+  (true, dir & "/" & file)
+
+proc loadPackageGraph(f: XlsxFile) =
+  ## Eager package-graph parse for open-edit preservation: every
+  ## `.rels` part keyed by owner part, content-type Defaults and
+  ## Overrides in file order, plus scalar app props and the typed
+  ## custom-property list. Absent parts stay empty (never errors);
+  ## malformed XML raises via `readXmlPart` like other parts.
+  for e in f.archive.entries:
+    if not e.name.endsWith(".rels"): continue
+    let (ok, owner) = relOwnerPart(e.name)
+    if not ok: continue
+    let root = readXmlPart(f, e.name)
+    if root == nil: continue
+    if not f.rels.hasKey(owner): f.rels[owner] = @[]
+    for r in readRels(root):
+      f.rels[owner].add XlsxRelEntry(id: r.id, target: r.target,
+        relType: r.relType, targetMode: r.mode)
+  let ctRoot = readXmlPart(f, "[Content_Types].xml")
+  if ctRoot != nil:
+    f.hasContentTypes = true
+    for d in childElemsL(ctRoot, "Default"):
+      f.contentDefaults.add XlsxContentDefault(
+        extension: optAttr(d, "Extension"),
+        contentType: optAttr(d, "ContentType"))
+    for o in childElemsL(ctRoot, "Override"):
+      f.contentOverrides.add XlsxContentOverride(
+        partName: optAttr(o, "PartName"),
+        contentType: optAttr(o, "ContentType"))
+  let appRoot = readXmlPart(f, "docProps/app.xml")
+  if appRoot != nil and localName(appRoot.tag) == "Properties":
+    f.hasAppProps = true
+    f.appProps.`template` = childText(firstChildL(appRoot, "Template"))
+    f.appProps.manager = childText(firstChildL(appRoot, "Manager"))
+    f.appProps.company = childText(firstChildL(appRoot, "Company"))
+    f.appProps.application = childText(firstChildL(appRoot, "Application"))
+    f.appProps.appVersion = childText(firstChildL(appRoot, "AppVersion"))
+    let lud = firstChildL(appRoot, "LinksUpToDate")
+    if lud != nil:
+      f.appProps.hasLinksUpToDate = true
+      f.appProps.linksUpToDate = childText(lud).strip().toLowerAscii() in
+        ["1", "true", "on", "yes"]
+    let ds = firstChildL(appRoot, "DocSecurity")
+    if ds != nil:
+      let raw = childText(ds).strip()
+      if raw != "":
+        f.appProps.hasDocSecurity = true
+        try: f.appProps.docSecurity = parseInt(raw)
+        except ValueError:
+          raise newException(XlsxError, "bad DocSecurity in app.xml: " & raw)
+    let sc = firstChildL(appRoot, "ScaleCrop")
+    if sc != nil:
+      f.appProps.hasScaleCrop = true
+      f.appProps.scaleCrop = childText(sc).strip().toLowerAscii() in
+        ["1", "true", "on", "yes"]
+  let custRoot = readXmlPart(f, "docProps/custom.xml")
+  if custRoot != nil and localName(custRoot.tag) == "Properties":
+    for p in childElemsL(custRoot, "property"):
+      let pname = optAttr(p, "name")
+      if pname == "": continue
+      var entry = XlsxCustomProp(name: pname)
+      let (hasPid, pid) = wbInt(p, "pid")
+      entry.hasPid = hasPid
+      entry.pid = pid
+      for c in p.children:
+        if c.kind != xnElement: continue
+        entry.vtType = localName(c.tag)
+        entry.text = childText(c)
+        break
+      f.customPropsList.add entry
 
 proc getDefinedNames*(f: XlsxFile): seq[XlsxDefinedName] =
   ## Defined names in workbook order. Worksheet scope wins over workbook

@@ -1115,6 +1115,126 @@ suite "xlsx writer W3+ P2c sheet extras":
     check "<autoFilter" notin bytesToStr(
       arch.readEntry("xl/worksheets/sheet1.xml"))
 
+suite "xlsx writer W3+ P2d package graph":
+  test "rels/content-types/workbook extras/app/custom survive open-edit":
+    let drawingBytes = strToBytes("<drawing-marker/>")
+    var w = newZipWriter()
+    w.addFile("[Content_Types].xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/><Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml"/><Override PartName="/xl/pivotCache/pivotCacheDefinition1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/><Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/><Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/></Types>""")
+    w.addFile("_rels/.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>""")
+    w.addFile("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" conformance="transitional"><fileVersion appName="Calc" lastEdited="6" lowestEdited="6" rupBuild="1"/><workbookPr/><bookViews><workbookView xWindow="0" yWindow="0" windowWidth="100" windowHeight="100" activeTab="0"/></bookViews><sheets><sheet name="Data" sheetId="1" r:id="rId2"/></sheets><functionGroups builtInGroupCount="1"><functionGroup name="STATS"/></functionGroups><externalReferences><externalReference r:id="rId1"/></externalReferences><calcPr calcId="124519"/><pivotCaches><pivotCache cacheId="0" r:id="rId5"/></pivotCaches><fileRecoveryPr autoRecover="1"/><extLst><ext uri="{9}"/></extLst></workbook>""")
+    w.addFile("xl/_rels/workbook.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition1.xml"/></Relationships>""")
+    w.addFile("xl/worksheets/sheet1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="A1"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>hdr</t></is></c></row></sheetData><drawing r:id="rId1"/><tableParts count="1"><tablePart r:id="rId2"/></tableParts></worksheet>""")
+    w.addFile("xl/worksheets/_rels/sheet1.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>""")
+    w.addFile("xl/styles.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>""")
+    w.addFile("xl/theme/theme1.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2><a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4><a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme></a:themeElements></a:theme>""")
+    w.addFile("xl/drawings/drawing1.xml", drawingBytes)
+    w.addFile("xl/externalLinks/externalLink1.xml", strToBytes("<externalLink-marker/>"))
+    w.addFile("xl/pivotCache/pivotCacheDefinition1.xml", strToBytes("<pivot-cache-marker/>"))
+    w.addFile("xl/tables/table1.xml", strToBytes("<table-marker/>"))
+    w.addFile("docProps/core.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>""")
+    w.addFile("docProps/app.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Template>Normal.dotm</Template><Manager>Mgr</Manager><Company>ACME</Company><Application>TestApp</Application><AppVersion>15.0</AppVersion></Properties>""")
+    w.addFile("docProps/custom.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="Count"><vt:i4>42</vt:i4></property><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="Owner"><vt:lpwstr>Alice</vt:lpwstr></property><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="4" name="Flag"><vt:bool>true</vt:bool></property></Properties>""")
+    var doc = openXlsxForEditBytes(w.toBytes())
+    check doc.conformance == "transitional"
+    check doc.externalReferences == @["rId1"]
+    check doc.pivotCaches.len == 1
+    check doc.pivotCaches[0].rid == "rId5"
+    check doc.functionGroups[0].name == "STATS"
+    check doc.hasFileRecoveryPr and doc.fileRecoveryPr.autoRecover
+    doc.setCellStr("Data", "A1", "edited")
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    check arch.readEntry("xl/drawings/drawing1.xml") == drawingBytes
+    check arch.readEntry("xl/externalLinks/externalLink1.xml") ==
+      strToBytes("<externalLink-marker/>")
+    let wbXml = bytesToStr(arch.readEntry("xl/workbook.xml"))
+    check "conformance=\"transitional\"" in wbXml
+    check "r:id=\"rId2\"" in wbXml # generated sheet id skips carried rId1
+    check "name=\"STATS\"" in wbXml
+    check "r:id=\"rId5\"" in wbXml # pivotCache ref keeps source id
+    check "autoRecover=\"1\"" in wbXml
+    check "<extLst" in wbXml
+    let wbRels = bytesToStr(arch.readEntry("xl/_rels/workbook.xml.rels"))
+    check "Id=\"rId1\"" in wbRels # externalLink keeps rId1
+    check "externalLinks/externalLink1.xml" in wbRels
+    check "Id=\"rId2\"" in wbRels # worksheet generated at rId2
+    check "pivotCache/pivotCacheDefinition1.xml" in wbRels
+    let sheetRels = bytesToStr(
+      arch.readEntry("xl/worksheets/_rels/sheet1.xml.rels"))
+    check "Id=\"rId1\"" in sheetRels
+    check "../drawings/drawing1.xml" in sheetRels
+    check "Id=\"rId2\"" in sheetRels
+    check "../tables/table1.xml" in sheetRels
+    let cts = bytesToStr(arch.readEntry("[Content_Types].xml"))
+    check "/xl/drawings/drawing1.xml" in cts
+    check "drawing+xml" in cts
+    check "pivotCacheDefinition+xml" in cts
+    check "/xl/tables/table1.xml" in cts
+    let appXml = bytesToStr(arch.readEntry("docProps/app.xml"))
+    check "<Manager>Mgr</Manager>" in appXml
+    check "<Company>ACME</Company>" in appXml
+    check "<Application>TestApp</Application>" in appXml
+    check ">Data<" in appXml # TitlesOfParts regenerated
+    let custXml = bytesToStr(arch.readEntry("docProps/custom.xml"))
+    check "<vt:i4>42</vt:i4>" in custXml
+    check "<vt:bool>true</vt:bool>" in custXml
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getSheetList() == @["Data"]
+    check f.getCellValue("Data", "A1") == "edited"
+    check f.getAppProps()["Manager"] == "Mgr"
+    check f.getCustomProps()["Count"] == "42"
+    check f.getCustomProps()["Owner"] == "Alice"
+    check f.getCustomProps()["Flag"] == "true"
+    check f.customPropsList.len == 3
+    check f.customPropsList[0].vtType == "i4"
+
+  test "hyperlink ids skip carried sheet rel ids":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "link")
+    doc.addHyperlink("Sheet1", "A1", "https://example.com")
+    doc.packageRels["xl/worksheets/sheet1.xml"] = @[
+      XlsxRelEntry(id: "rIdH1", target: "../drawings/drawing1.xml",
+        relType: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing")]
+    doc.rawParts["xl/drawings/drawing1.xml"] = strToBytes("<drawing/>")
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let rels = bytesToStr(
+      arch.readEntry("xl/worksheets/_rels/sheet1.xml.rels"))
+    check "Id=\"rIdH1\"" in rels # carried drawing keeps its id
+    check "Id=\"rIdH2\"" in rels # hyperlink minted past the collision
+    check "https://example.com" in rels
+    let sheetXml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
+    check "r:id=\"rIdH2\"" in sheetXml
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let (found, link) = f.getCellHyperlink("Sheet1", "A1")
+    check found
+    check link.target == "https://example.com"
+
+  test "root rels carried entries remap on collision":
+    var doc = newXlsxDoc()
+    doc.setCellInt("Sheet1", "A1", 1)
+    doc.packageRels[""] = @[XlsxRelEntry(id: "rId1",
+      target: "docProps/thumbnail.jpeg",
+      relType: "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail")]
+    let arch = openZipBytes(doc.saveXlsxBytes())
+    let rels = bytesToStr(arch.readEntry("_rels/.rels"))
+    check "officeDocument" in rels
+    check "Id=\"rIdC1\"" in rels
+    check "docProps/thumbnail.jpeg" in rels
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

@@ -715,6 +715,63 @@ type
     tag*: string ## local element name (schema slot)
     xml*: string ## serialized element, re-emitted verbatim
 
+  XlsxRelEntry* = object
+    ## One package relationship (excelize `xlsxRelationship` parity).
+    id*: string
+    target*: string
+    relType*: string
+    targetMode*: string ## "" = Internal
+
+  XlsxContentDefault* = object
+    ## One `[Content_Types].xml` Default entry.
+    extension*: string
+    contentType*: string
+
+  XlsxContentOverride* = object
+    ## One `[Content_Types].xml` Override entry.
+    partName*: string ## with leading `/`, as written
+    contentType*: string
+
+  XlsxFunctionGroup* = object
+    ## One workbook `functionGroup` name.
+    name*: string
+
+  XlsxPivotCache* = object
+    ## One `pivotCaches/pivotCache` reference.
+    cacheId*: int
+    rid*: string
+
+  XlsxFileRecoveryPr* = object
+    ## Workbook `fileRecoveryPr` flags (excelize parity).
+    autoRecover*: bool
+    crashSave*: bool
+    dataExtractLoad*: bool
+    repairLoad*: bool
+
+  XlsxAppProps* = object
+    ## Scalar `docProps/app.xml` fields (excelize app props parity).
+    ## `HeadingPairs`/`TitlesOfParts` are not stored: the writer
+    ## regenerates them from the sheet list when these are present.
+    `template`*: string
+    manager*: string
+    company*: string
+    linksUpToDate*: bool
+    hasLinksUpToDate*: bool
+    docSecurity*: int
+    hasDocSecurity*: bool
+    scaleCrop*: bool
+    hasScaleCrop*: bool
+    application*: string
+    appVersion*: string
+
+  XlsxCustomProp* = object
+    ## One typed `docProps/custom.xml` property (vt:* child kept).
+    name*: string
+    vtType*: string ## e.g. "lpwstr", "i4", "bool", "filetime"
+    text*: string ## raw value text as written
+    pid*: int
+    hasPid*: bool
+
   XlsxSheet* = object
     name*: string
     sheetId*: int
@@ -846,6 +903,25 @@ type
     bookViews*: seq[XlsxBookView] ## parsed `<bookViews>` in file order
     calcPr*: XlsxCalcPr ## parsed `<calcPr>` attrs
     hasCalcPr*: bool
+    conformance*: string ## workbook root `conformance` attr
+    functionGroups*: seq[XlsxFunctionGroup] ## parsed function groups
+    functionGroupsCount*: int ## stored builtInGroupCount attr
+    hasFunctionGroups*: bool
+    externalReferences*: seq[string] ## externalReference r:ids
+    hasExternalReferences*: bool
+    pivotCaches*: seq[XlsxPivotCache] ## parsed pivot cache refs
+    hasPivotCaches*: bool
+    fileRecoveryPr*: XlsxFileRecoveryPr ## parsed recovery flags
+    hasFileRecoveryPr*: bool
+    preservedWorkbook*: seq[XlsxPreservedElement] ## inner-XML slots
+    rels*: Table[string, seq[XlsxRelEntry]] ## owner part -> rels
+      ## ("" owner = package root `_rels/.rels`)
+    contentDefaults*: seq[XlsxContentDefault] ## content-type Defaults
+    contentOverrides*: seq[XlsxContentOverride] ## content-type Overrides
+    hasContentTypes*: bool
+    appProps*: XlsxAppProps ## parsed `docProps/app.xml` scalars
+    hasAppProps*: bool
+    customPropsList*: seq[XlsxCustomProp] ## typed custom props
     definedNames*: seq[XlsxDefinedName] ## workbook order
     sheets*: Table[string, XlsxSheet] ## parsed-sheet cache
     sstLoaded*: bool

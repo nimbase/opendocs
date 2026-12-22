@@ -71,6 +71,7 @@ proc openXlsxBytes*(data: seq[byte],
       remaining -= e.uncompressedSize
   loadWorkbook(result)
   loadStyles(result)
+  loadPackageGraph(result)
 
 proc openXlsx*(path: string,
     opts: XlsxReadOpts = XlsxReadOpts()): XlsxFile =

@@ -25,7 +25,9 @@
 ## W3+ P2b adds the print setup group (options/margins/pageSetup/
 ## headerFooter/breaks). W3+ P2c adds sheetProtection, autoFilter/
 ## sortState, drawing/table refs, and inner-XML preserved slots,
-## with full schema-order worksheet emission.
+## with full schema-order worksheet emission. W3+ P2d adds the
+## remaining workbook structs and package-graph (rels/content-types)
+## preservation with id-collision-safe merging.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -216,6 +218,23 @@ type
     hasWorkbookProtection*: bool
     bookViews*: seq[XlsxBookView]
     calcPr*: XlsxCalcPr
+    conformance*: string
+    functionGroups*: seq[XlsxFunctionGroup]
+    functionGroupsCount*: int
+    hasFunctionGroups*: bool
+    externalReferences*: seq[string]
+    hasExternalReferences*: bool
+    pivotCaches*: seq[XlsxPivotCache]
+    hasPivotCaches*: bool
+    fileRecoveryPr*: XlsxFileRecoveryPr
+    hasFileRecoveryPr*: bool
+    preservedWorkbook*: seq[XlsxPreservedElement]
+    packageRels*: Table[string, seq[XlsxRelEntry]] ## owner part -> rels
+    contentDefaults*: seq[XlsxContentDefault]
+    contentOverrides*: seq[XlsxContentOverride]
+    appProps*: XlsxAppProps
+    hasAppProps*: bool
+    customPropsTyped*: seq[XlsxCustomProp]
     appCompany*: string
     customProps*: Table[string, string]
     definedNames*: seq[XlsxDefinedName]
@@ -384,6 +403,7 @@ proc newXlsxDoc*(date1904 = false): XlsxDoc =
     sstIndex: initTable[string, int](),
     customProps: initTable[string, string](),
     styleNumFmtIds: initTable[string, int](),
+    packageRels: initTable[string, seq[XlsxRelEntry]](),
     rawParts: initTable[string, seq[byte]]())
   result.sheets.add XlsxWSheet(name: "Sheet1", sheetId: 1,
     cells: initTable[int, XlsxWCell](),
@@ -1514,6 +1534,32 @@ proc writeSheetView(e: var XlsxEmit, v: XlsxSheetView) =
     e.emptyTag("selection", sattrs)
   e.closeTag("sheetView")
 
+proc sheetKeptRels(doc: XlsxDoc, s: XlsxWSheet): seq[XlsxRelEntry] =
+  ## Carried sheet rels minus hyperlinks (regenerated from the model;
+  ## drawing/table/comment entries keep their source ids).
+  let owner = "xl/worksheets/sheet" & $s.sheetId & ".xml"
+  for entry in doc.packageRels.getOrDefault(owner):
+    if entry.relType.endsWith("/hyperlink"): continue
+    result.add entry
+
+proc sheetHyperlinkIds(doc: XlsxDoc, s: XlsxWSheet): seq[string] =
+  ## `rIdH<n>` ids for external hyperlinks in sheet order, skipping
+  ## ids reserved by surviving carried sheet rels. Both the sheet
+  ## XML and its rels part mint through here so ids always agree.
+  var used = initTable[string, bool]()
+  for entry in sheetKeptRels(doc, s):
+    used[entry.id] = true
+  var counter = 1
+  for h in s.hyperlinks:
+    if h.target == "": continue
+    var id = "rIdH" & $counter
+    while used.hasKey(id):
+      inc counter
+      id = "rIdH" & $counter
+    used[id] = true
+    inc counter
+    result.add id
+
 proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   let s = doc.sheets[si]
   e.decl()
@@ -1761,15 +1807,16 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   if s.hyperlinks.len > 0:
     # External links mint `rIdH1...` in first-seen order (same order
     # as the sheet `.rels` writer below, so ids agree).
-    var hid = 0
+    let hIds = sheetHyperlinkIds(doc, s)
+    var hIdx = 0
     e.openTag("hyperlinks")
     for h in s.hyperlinks:
       var attrs = xlsxAttr("ref", h.cell)
       if h.display != "": attrs.add xlsxAttr("display", h.display)
       if h.tooltip != "": attrs.add xlsxAttr("tooltip", h.tooltip)
       if h.target != "":
-        inc hid
-        attrs.add xlsxAttr("r:id", "rIdH" & $hid)
+        attrs.add xlsxAttr("r:id", hIds[hIdx])
+        inc hIdx
       if h.location != "": attrs.add xlsxAttr("location", h.location)
       e.emptyTag("hyperlink", attrs)
     e.closeTag("hyperlinks")
@@ -1900,25 +1947,36 @@ proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   e.writePreserved(s, "extLst")
   e.closeTag("worksheet")
 
-proc writeSheetRelsXml(e: var XlsxEmit, s: XlsxWSheet): bool =
-  ## Sheet `.rels` for external hyperlinks. Returns false (no part)
-  ## when the sheet carries none.
+proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
+    s: XlsxWSheet): bool =
+  ## Sheet `.rels`: generated external-hyperlink entries (ids from
+  ## `sheetHyperlinkIds`) plus surviving carried entries verbatim.
+  ## Returns false (no part) when the sheet carries neither.
   var ext: seq[XlsxHyperlink] = @[]
   for h in s.hyperlinks:
     if h.target != "": ext.add h
-  if ext.len == 0: return false
+  let kept = sheetKeptRels(doc, s)
+  if ext.len == 0 and kept.len == 0: return false
   e.decl()
   e.openTag("Relationships",
     xlsxAttr("xmlns",
       "http://schemas.openxmlformats.org/package/2006/relationships"))
   const relNs =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  let hIds = sheetHyperlinkIds(doc, s)
   for i, h in ext:
     e.emptyTag("Relationship",
-      xlsxAttr("Id", "rIdH" & $(i + 1)) &
+      xlsxAttr("Id", hIds[i]) &
       xlsxAttr("Type", relNs & "/hyperlink") &
       xlsxAttr("Target", h.target) &
       xlsxAttr("TargetMode", "External"))
+  for entry in kept:
+    var attrs = xlsxAttr("Id", entry.id) &
+      xlsxAttr("Type", entry.relType) &
+      xlsxAttr("Target", entry.target)
+    if entry.targetMode != "":
+      attrs.add xlsxAttr("TargetMode", entry.targetMode)
+    e.emptyTag("Relationship", attrs)
   e.closeTag("Relationships")
   true
 
@@ -2272,13 +2330,73 @@ proc writeThemeXml(e: var XlsxEmit) =
   e.closeTag("a:themeElements")
   e.closeTag("a:theme")
 
+proc allocRelId(used: var Table[string, bool], counter: var int): string =
+  ## Next free `rIdN` skipping ids reserved by carried entries.
+  while true:
+    let id = "rId" & $counter
+    inc counter
+    if not used.hasKey(id):
+      used[id] = true
+      return id
+
+proc workbookRelPlan(doc: XlsxDoc): tuple[sheetIds: seq[string],
+    entries: seq[XlsxRelEntry]] =
+  ## Generated workbook relationships plus surviving carried ones.
+  ## Superseded carried entries (worksheets/styles/theme/SST that the
+  ## writer regenerates) drop out; the rest keep their source ids so
+  ## modeled references (pivotCaches, externalReferences) stay valid,
+  ## and generated ids skip the reserved set.
+  const relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  let carriedAll = doc.packageRels.getOrDefault("xl/workbook.xml")
+  var sheetTargets = initTable[string, bool]()
+  for s in doc.sheets:
+    sheetTargets[joinPkgPath("xl/workbook.xml",
+      "worksheets/sheet" & $s.sheetId & ".xml")] = true
+  var kept: seq[XlsxRelEntry] = @[]
+  for entry in carriedAll:
+    if entry.relType.endsWith("/worksheet") and
+        sheetTargets.hasKey(joinPkgPath("xl/workbook.xml", entry.target)):
+      continue
+    if entry.relType.endsWith("/styles"): continue
+    if entry.relType.endsWith("/theme"): continue
+    if entry.relType.endsWith("/sharedStrings") and doc.sst.len > 0:
+      continue
+    kept.add entry
+  var used = initTable[string, bool]()
+  for entry in kept:
+    used[entry.id] = true
+  var counter = 1
+  for s in doc.sheets:
+    let id = allocRelId(used, counter)
+    result.sheetIds.add id
+    result.entries.add XlsxRelEntry(id: id,
+      target: "worksheets/sheet" & $s.sheetId & ".xml",
+      relType: relNs & "/worksheet")
+  result.entries.add XlsxRelEntry(id: allocRelId(used, counter),
+    target: "styles.xml", relType: relNs & "/styles")
+  result.entries.add XlsxRelEntry(id: allocRelId(used, counter),
+    target: "theme/theme1.xml", relType: relNs & "/theme")
+  if doc.sst.len > 0:
+    result.entries.add XlsxRelEntry(id: allocRelId(used, counter),
+      target: "sharedStrings.xml", relType: relNs & "/sharedStrings")
+  for entry in kept:
+    result.entries.add entry
+
+proc writePreservedWorkbook(e: var XlsxEmit, doc: XlsxDoc, slot: string) =
+  ## Re-emit carried workbook inner-XML elements for one schema slot.
+  for p in doc.preservedWorkbook:
+    if p.tag == slot:
+      e.addRaw(p.xml)
+
 proc writeWorkbookXml(e: var XlsxEmit, doc: XlsxDoc) =
   e.decl()
-  e.openTag("workbook",
-    xlsxAttr("xmlns",
+  var rootAttrs = xlsxAttr("xmlns",
       "http://schemas.openxmlformats.org/spreadsheetml/2006/main") &
     xlsxAttr("xmlns:r",
-      "http://schemas.openxmlformats.org/officeDocument/2006/relationships"))
+      "http://schemas.openxmlformats.org/officeDocument/2006/relationships")
+  if doc.conformance != "":
+    rootAttrs.add xlsxAttr("conformance", doc.conformance)
+  e.openTag("workbook", rootAttrs)
   var fvattrs = ""
   if doc.fileVersion.appName != "":
     fvattrs.add xlsxAttr("appName", doc.fileVersion.appName)
@@ -2291,6 +2409,7 @@ proc writeWorkbookXml(e: var XlsxEmit, doc: XlsxDoc) =
   if doc.fileVersion.rupBuild != "":
     fvattrs.add xlsxAttr("rupBuild", doc.fileVersion.rupBuild)
   e.emptyTag("fileVersion", fvattrs)
+  e.writePreservedWorkbook(doc, "fileSharing")
   var wpattrs = ""
   if doc.date1904: wpattrs.add xlsxAttr("date1904", "1")
   if doc.workbookPr.showObjects != "":
@@ -2332,6 +2451,7 @@ proc writeWorkbookXml(e: var XlsxEmit, doc: XlsxDoc) =
     wpattrs.add xlsxAttr("defaultThemeVersion",
       doc.workbookPr.defaultThemeVersion)
   e.emptyTag("workbookPr", wpattrs)
+  e.writePreservedWorkbook(doc, "AlternateContent")
   if doc.hasWorkbookProtection:
     var protAttrs = ""
     if doc.workbookProtection.lockRevision:
@@ -2400,13 +2520,33 @@ proc writeWorkbookXml(e: var XlsxEmit, doc: XlsxDoc) =
       xlsxAttr("windowWidth", "14805") & xlsxAttr("windowHeight", "8010"))
   e.closeTag("bookViews")
   e.openTag("sheets")
+  let relPlan = workbookRelPlan(doc)
   for i, s in doc.sheets:
     var sattrs = xlsxAttr("name", s.name) &
       xlsxAttr("sheetId", $s.sheetId)
     if s.state != "": sattrs.add xlsxAttr("state", s.state)
-    sattrs.add xlsxAttr("r:id", "rId" & $(i + 1))
+    sattrs.add xlsxAttr("r:id", relPlan.sheetIds[i])
     e.emptyTag("sheet", sattrs)
   e.closeTag("sheets")
+  if doc.hasFunctionGroups:
+    var fgAttrs = ""
+    if doc.functionGroupsCount != 0:
+      fgAttrs.add xlsxAttr("builtInGroupCount", $doc.functionGroupsCount)
+    if doc.functionGroups.len == 0:
+      e.emptyTag("functionGroups", fgAttrs)
+    else:
+      e.openTag("functionGroups", fgAttrs)
+      for g in doc.functionGroups:
+        e.emptyTag("functionGroup", xlsxAttr("name", g.name))
+      e.closeTag("functionGroups")
+  if doc.hasExternalReferences:
+    if doc.externalReferences.len == 0:
+      e.emptyTag("externalReferences")
+    else:
+      e.openTag("externalReferences")
+      for rid in doc.externalReferences:
+        e.emptyTag("externalReference", xlsxAttr("r:id", rid))
+      e.closeTag("externalReferences")
   if doc.definedNames.len > 0:
     e.openTag("definedNames")
     for dn in doc.definedNames:
@@ -2446,37 +2586,56 @@ proc writeWorkbookXml(e: var XlsxEmit, doc: XlsxDoc) =
   if doc.calcPr.calcOnSave: cattrs.add xlsxAttr("calcOnSave", "1")
   if doc.calcPr.fullPrecision: cattrs.add xlsxAttr("fullPrecision", "1")
   e.emptyTag("calcPr", cattrs)
+  e.writePreservedWorkbook(doc, "oleSize")
+  e.writePreservedWorkbook(doc, "customWorkbookViews")
+  if doc.hasPivotCaches:
+    if doc.pivotCaches.len == 0:
+      e.emptyTag("pivotCaches")
+    else:
+      e.openTag("pivotCaches")
+      for pc in doc.pivotCaches:
+        e.emptyTag("pivotCache",
+          xlsxAttr("cacheId", $pc.cacheId) & xlsxAttr("r:id", pc.rid))
+      e.closeTag("pivotCaches")
+  e.writePreservedWorkbook(doc, "smartTagPr")
+  e.writePreservedWorkbook(doc, "smartTagTypes")
+  e.writePreservedWorkbook(doc, "webPublishing")
+  if doc.hasFileRecoveryPr:
+    var frAttrs = ""
+    if doc.fileRecoveryPr.autoRecover:
+      frAttrs.add xlsxAttr("autoRecover", "1")
+    if doc.fileRecoveryPr.crashSave:
+      frAttrs.add xlsxAttr("crashSave", "1")
+    if doc.fileRecoveryPr.dataExtractLoad:
+      frAttrs.add xlsxAttr("dataExtractLoad", "1")
+    if doc.fileRecoveryPr.repairLoad:
+      frAttrs.add xlsxAttr("repairLoad", "1")
+    e.emptyTag("fileRecoveryPr", frAttrs)
+  e.writePreservedWorkbook(doc, "webPublishObjects")
+  e.writePreservedWorkbook(doc, "extLst")
   e.closeTag("workbook")
 
 proc writeWorkbookRels(e: var XlsxEmit, doc: XlsxDoc) =
+  ## Generated entries (ids from `workbookRelPlan`, skipping carried
+  ## ids) followed by surviving carried entries verbatim.
   e.decl()
   e.openTag("Relationships",
     xlsxAttr("xmlns",
       "http://schemas.openxmlformats.org/package/2006/relationships"))
-  const relNs =
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-  for i, s in doc.sheets:
-    e.emptyTag("Relationship",
-      xlsxAttr("Id", "rId" & $(i + 1)) &
-      xlsxAttr("Type", relNs & "/worksheet") &
-      xlsxAttr("Target", "worksheets/sheet" & $s.sheetId & ".xml"))
-  let styleId = doc.sheets.len + 1
-  e.emptyTag("Relationship",
-    xlsxAttr("Id", "rId" & $styleId) &
-    xlsxAttr("Type", relNs & "/styles") &
-    xlsxAttr("Target", "styles.xml"))
-  e.emptyTag("Relationship",
-    xlsxAttr("Id", "rId" & $(styleId + 1)) &
-    xlsxAttr("Type", relNs & "/theme") &
-    xlsxAttr("Target", "theme/theme1.xml"))
-  if doc.sst.len > 0:
-    e.emptyTag("Relationship",
-      xlsxAttr("Id", "rId" & $(styleId + 2)) &
-      xlsxAttr("Type", relNs & "/sharedStrings") &
-      xlsxAttr("Target", "sharedStrings.xml"))
+  let plan = workbookRelPlan(doc)
+  for entry in plan.entries:
+    var attrs = xlsxAttr("Id", entry.id) &
+      xlsxAttr("Type", entry.relType) &
+      xlsxAttr("Target", entry.target)
+    if entry.targetMode != "":
+      attrs.add xlsxAttr("TargetMode", entry.targetMode)
+    e.emptyTag("Relationship", attrs)
   e.closeTag("Relationships")
 
-proc writeRootRels(e: var XlsxEmit) =
+proc writeRootRels(e: var XlsxEmit, doc: XlsxDoc) =
+  ## Generated root rels plus surviving carried root entries (the
+  ## three regenerated types drop out; colliding ids remap to
+  ## `rIdC<n>` since nothing references root rel ids by name).
   e.decl()
   e.openTag("Relationships",
     xlsxAttr("xmlns",
@@ -2497,6 +2656,30 @@ proc writeRootRels(e: var XlsxEmit) =
     xlsxAttr("Id", "rId3") &
     xlsxAttr("Type", docNs & "/extended-properties") &
     xlsxAttr("Target", "docProps/app.xml"))
+  var used = initTable[string, bool]()
+  used["rId1"] = true
+  used["rId2"] = true
+  used["rId3"] = true
+  var counter = 1
+  for entry in doc.packageRels.getOrDefault(""):
+    if entry.relType.endsWith("/officeDocument"): continue
+    if entry.relType.endsWith("/core-properties"): continue
+    if entry.relType.endsWith("/extended-properties"): continue
+    var emitEntry = entry
+    if used.hasKey(emitEntry.id):
+      while true:
+        let nid = "rIdC" & $counter
+        inc counter
+        if not used.hasKey(nid):
+          emitEntry.id = nid
+          break
+    used[emitEntry.id] = true
+    var attrs = xlsxAttr("Id", emitEntry.id) &
+      xlsxAttr("Type", emitEntry.relType) &
+      xlsxAttr("Target", emitEntry.target)
+    if emitEntry.targetMode != "":
+      attrs.add xlsxAttr("TargetMode", emitEntry.targetMode)
+    e.emptyTag("Relationship", attrs)
   e.closeTag("Relationships")
 
 proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
@@ -2511,6 +2694,15 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
   e.emptyTag("Default",
     xlsxAttr("Extension", "xml") &
     xlsxAttr("ContentType", "application/xml"))
+  var defaultExts = initTable[string, bool]()
+  defaultExts["rels"] = true
+  defaultExts["xml"] = true
+  for d in doc.contentDefaults:
+    if d.extension == "" or defaultExts.hasKey(d.extension): continue
+    defaultExts[d.extension] = true
+    e.emptyTag("Default",
+      xlsxAttr("Extension", d.extension) &
+      xlsxAttr("ContentType", d.contentType))
   e.emptyTag("Override",
     xlsxAttr("PartName", "/xl/workbook.xml") &
     xlsxAttr("ContentType",
@@ -2541,13 +2733,39 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
     xlsxAttr("PartName", "/docProps/app.xml") &
     xlsxAttr("ContentType",
       "application/vnd.openxmlformats-officedocument.extended-properties+xml"))
-  if doc.customProps.len > 0:
+  if doc.customProps.len > 0 or doc.customPropsTyped.len > 0:
     e.emptyTag("Override",
       xlsxAttr("PartName", "/docProps/custom.xml") &
       xlsxAttr("ContentType",
         "application/vnd.openxmlformats-officedocument.custom-properties+xml"))
+  var modeledParts = initTable[string, bool]()
+  modeledParts["xl/workbook.xml"] = true
+  for s in doc.sheets:
+    modeledParts["xl/worksheets/sheet" & $s.sheetId & ".xml"] = true
+  modeledParts["xl/styles.xml"] = true
+  modeledParts["xl/theme/theme1.xml"] = true
+  if doc.sst.len > 0:
+    modeledParts["xl/sharedStrings.xml"] = true
+  modeledParts["docProps/core.xml"] = true
+  modeledParts["docProps/app.xml"] = true
+  if doc.customProps.len > 0 or doc.customPropsTyped.len > 0:
+    modeledParts["docProps/custom.xml"] = true
+  var carriedEmitted = initTable[string, bool]()
+  for ov in doc.contentOverrides:
+    let part = if ov.partName.startsWith("/"): ov.partName[1 .. ^1]
+      else: ov.partName
+    if modeledParts.hasKey(part): continue
+    if carriedEmitted.hasKey(part): continue
+    if not doc.rawParts.hasKey(part): continue
+    let shownName = if ov.partName.startsWith("/"): ov.partName
+      else: "/" & part
+    e.emptyTag("Override",
+      xlsxAttr("PartName", shownName) &
+      xlsxAttr("ContentType", ov.contentType))
+    carriedEmitted[part] = true
   for name in doc.rawParts.keys:
     if name == "[Content_Types].xml" or name == "_rels/.rels": continue
+    if carriedEmitted.hasKey(name): continue
     if name.endsWith(".rels"): continue
     if name == "xl/workbook.xml" or name == "xl/styles.xml" or
         name == "xl/sharedStrings.xml" or name == "docProps/core.xml" or
@@ -2610,28 +2828,95 @@ proc writeAppXml(e: var XlsxEmit, doc: XlsxDoc) =
       "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties") &
     xlsxAttr("xmlns:vt",
       "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"))
-  e.elemNode("Application", "opendocs")
-  if doc.appCompany != "": e.elemNode("Company", doc.appCompany)
+  if doc.hasAppProps:
+    let ap = doc.appProps
+    if ap.`template` != "": e.elemNode("Template", ap.`template`)
+    if ap.manager != "": e.elemNode("Manager", ap.manager)
+    let company = if ap.company != "": ap.company else: doc.appCompany
+    if company != "": e.elemNode("Company", company)
+    if ap.hasLinksUpToDate:
+      e.elemNode("LinksUpToDate", if ap.linksUpToDate: "true" else: "false")
+    if ap.hasDocSecurity:
+      e.elemNode("DocSecurity", $ap.docSecurity)
+    if ap.hasScaleCrop:
+      e.elemNode("ScaleCrop", if ap.scaleCrop: "true" else: "false")
+    e.openTag("HeadingPairs")
+    e.openTag("vt:vector",
+      xlsxAttr("size", "1") & xlsxAttr("baseType", "variant"))
+    e.openTag("vt:variant")
+    e.elemNode("vt:lpwstr", "Worksheets")
+    e.closeTag("vt:variant")
+    e.openTag("vt:variant")
+    e.elemNode("vt:i4", $doc.sheets.len)
+    e.closeTag("vt:variant")
+    e.closeTag("vt:vector")
+    e.closeTag("HeadingPairs")
+    e.openTag("TitlesOfParts")
+    e.openTag("vt:vector",
+      xlsxAttr("size", $doc.sheets.len) & xlsxAttr("baseType", "lpwstr"))
+    for s in doc.sheets:
+      e.elemNode("vt:lpwstr", s.name)
+    e.closeTag("vt:vector")
+    e.closeTag("TitlesOfParts")
+    e.elemNode("Application",
+      if ap.application != "": ap.application else: "opendocs")
+    if ap.appVersion != "": e.elemNode("AppVersion", ap.appVersion)
+  else:
+    e.elemNode("Application", "opendocs")
+    if doc.appCompany != "": e.elemNode("Company", doc.appCompany)
   e.closeTag("Properties")
 
 proc writeCustomXml(e: var XlsxEmit, doc: XlsxDoc) =
+  ## Typed carried properties keep their `vt:*` type and pid; the
+  ## string table overlays them by name (table wins as lpwstr) and
+  ## appends new names sorted with fresh pids past the max carried pid.
   e.decl()
   e.openTag("Properties",
     xlsxAttr("xmlns",
       "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties") &
     xlsxAttr("xmlns:vt",
       "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"))
-  var pid = 2
+  var rows: seq[XlsxCustomProp] = @[]
+  var seen = initTable[string, bool]()
+  var maxPid = 1
+  for p in doc.customPropsTyped:
+    var entry = p
+    if entry.hasPid: maxPid = max(maxPid, entry.pid)
+    if doc.customProps.hasKey(entry.name):
+      # The string table only wins when the caller actually changed
+      # the value; hydrate fills it with flattened typed text, which
+      # must not downgrade typed props (i4/bool/...) to lpwstr.
+      let tv = doc.customProps[entry.name]
+      let typedFlat = if entry.vtType == "bool":
+        (if entry.text.strip().toLowerAscii() in ["1", "true", "on", "yes"]:
+          "true" else: "false")
+      else: entry.text
+      if tv != typedFlat:
+        entry.vtType = "lpwstr"
+        entry.text = tv
+    rows.add entry
+    seen[entry.name] = true
   var names: seq[string] = @[]
-  for k in doc.customProps.keys: names.add k
+  for k in doc.customProps.keys:
+    if not seen.hasKey(k): names.add k
   names.sort()
+  var nextPid = max(2, maxPid + 1)
   for name in names:
+    rows.add XlsxCustomProp(name: name, vtType: "lpwstr",
+      text: doc.customProps[name], pid: nextPid, hasPid: true)
+    inc nextPid
+  var assignPid = max(2, maxPid + 1)
+  for row in rows:
+    var pid = row.pid
+    if not row.hasPid:
+      pid = assignPid
+      inc assignPid
+    let vt = if row.vtType != "": row.vtType else: "lpwstr"
     e.openTag("property",
       xlsxAttr("fmtid", "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}") &
-      xlsxAttr("pid", $pid) & xlsxAttr("name", name))
-    e.elemNode("vt:lpwstr", doc.customProps[name])
+      xlsxAttr("pid", $pid) & xlsxAttr("name", row.name))
+    e.elemNode("vt:" & vt, row.text)
     e.closeTag("property")
-    inc pid
   e.closeTag("Properties")
 
 # ------------------------------------------------------------- packaging
@@ -2643,7 +2928,7 @@ proc buildParts(doc: var XlsxDoc, e: var XlsxEmit):
   e.writeContentTypes(doc)
   result.add ("[Content_Types].xml", e.toBytes())
   e.clear()
-  e.writeRootRels()
+  e.writeRootRels(doc)
   result.add ("_rels/.rels", e.toBytes())
   e.clear()
   e.writeWorkbookXml(doc)
@@ -2672,18 +2957,47 @@ proc buildParts(doc: var XlsxDoc, e: var XlsxEmit):
     result.add ("xl/worksheets/sheet" & $doc.sheets[si].sheetId & ".xml",
       e.toBytes())
     e.clear()
-    if e.writeSheetRelsXml(doc.sheets[si]):
+    if e.writeSheetRelsXml(doc, doc.sheets[si]):
       result.add (sheetRelsPath(
         "xl/worksheets/sheet" & $doc.sheets[si].sheetId & ".xml"),
         e.toBytes())
       e.clear()
+  # Carried rels parts for owners the writer does not regenerate
+  # (drawings, pivot tables, comments, ...): verbatim from the
+  # package graph, keyed by owner part path.
+  for owner, entries in doc.packageRels:
+    if owner == "" or owner == "xl/workbook.xml": continue
+    if entries.len == 0: continue
+    var isSheetOwner = false
+    for s in doc.sheets:
+      if owner == "xl/worksheets/sheet" & $s.sheetId & ".xml":
+        isSheetOwner = true
+        break
+    if isSheetOwner: continue
+    let slash = owner.rfind('/')
+    let relsPath = if slash < 0: "_rels/" & owner & ".rels"
+      else: owner[0 .. slash] & "_rels/" & owner[slash + 1 .. ^1] & ".rels"
+    e.decl()
+    e.openTag("Relationships",
+      xlsxAttr("xmlns",
+        "http://schemas.openxmlformats.org/package/2006/relationships"))
+    for entry in entries:
+      var attrs = xlsxAttr("Id", entry.id) &
+        xlsxAttr("Type", entry.relType) &
+        xlsxAttr("Target", entry.target)
+      if entry.targetMode != "":
+        attrs.add xlsxAttr("TargetMode", entry.targetMode)
+      e.emptyTag("Relationship", attrs)
+    e.closeTag("Relationships")
+    result.add (relsPath, e.toBytes())
+    e.clear()
   e.writeCoreXml(doc)
   result.add ("docProps/core.xml", e.toBytes())
   e.clear()
   e.writeAppXml(doc)
   result.add ("docProps/app.xml", e.toBytes())
   e.clear()
-  if doc.customProps.len > 0:
+  if doc.customProps.len > 0 or doc.customPropsTyped.len > 0:
     e.writeCustomXml(doc)
     result.add ("docProps/custom.xml", e.toBytes())
     e.clear()
@@ -2909,6 +3223,7 @@ proc openXlsxForEditBytes*(data: seq[byte],
       sstIndex: initTable[string, int](),
       customProps: initTable[string, string](),
       styleNumFmtIds: initTable[string, int](),
+      packageRels: initTable[string, seq[XlsxRelEntry]](),
       rawParts: initTable[string, seq[byte]]())
     # Style tables verbatim (seed-compatible: file tables replace the
     # blank seeds wholesale, so indices align with hydrated cells).
@@ -2986,6 +3301,35 @@ proc openXlsxForEditBytes*(data: seq[byte],
     # The calc chain never survives an edit boundary (dropped below),
     # so force a full recalculation on load in the saved package.
     result.calcPr.fullCalcOnLoad = true
+    result.conformance = f.conformance
+    result.functionGroups = f.functionGroups
+    result.functionGroupsCount = f.functionGroupsCount
+    result.hasFunctionGroups = f.hasFunctionGroups
+    result.externalReferences = f.externalReferences
+    result.hasExternalReferences = f.hasExternalReferences
+    result.pivotCaches = f.pivotCaches
+    result.hasPivotCaches = f.hasPivotCaches
+    result.fileRecoveryPr = f.fileRecoveryPr
+    result.hasFileRecoveryPr = f.hasFileRecoveryPr
+    result.preservedWorkbook = f.preservedWorkbook
+    result.appProps = f.appProps
+    result.hasAppProps = f.hasAppProps
+    result.customPropsTyped = f.customPropsList
+    result.contentDefaults = f.contentDefaults
+    result.contentOverrides = f.contentOverrides
+    let srcWbPath = workbookPath(f)
+    var sheetPartRename = initTable[string, string]()
+    for sname in f.sheetOrder:
+      if f.sheetParts.hasKey(sname):
+        sheetPartRename[f.sheetParts[sname]] =
+          "xl/worksheets/sheet" & $f.sheetIds.getOrDefault(sname) & ".xml"
+    for owner, entries in f.rels:
+      var key = owner
+      if owner == srcWbPath:
+        key = "xl/workbook.xml"
+      elif sheetPartRename.hasKey(owner):
+        key = sheetPartRename[owner]
+      result.packageRels[key] = entries
     # Sheets (workbook order, ids preserved).
     for name in f.sheetOrder:
       if not f.sheetParts.hasKey(name):
@@ -3133,6 +3477,7 @@ proc openXlsxForEditBytes*(data: seq[byte],
     for e in f.archive.entries:
       if modeled.hasKey(e.name): continue
       if e.name == "xl/calcChain.xml": continue
+      if e.name.endsWith(".rels"): continue # carried in packageRels
       result.rawParts[e.name] = f.readBytesPart(e.name)
   finally:
     f.closeXlsx()

@@ -241,8 +241,34 @@ instead of dropping:
   after breaks), replacing the earlier merges-right-after-sheetData
   placement.
 
-See `tests/t_xlsx_write.nim` (57/57: W1 cells, W2 extras, W3 styles,
+## W3+ P2d package graph and remaining workbook structs
+
+- Workbook: `conformance` attr, `functionGroups`,
+  `externalReferences`, `pivotCaches`, `fileRecoveryPr` modeled;
+  `fileSharing`, `AlternateContent`, `oleSize`,
+  `customWorkbookViews`, `smartTagPr`/`smartTagTypes`,
+  `webPublishing`, `webPublishObjects`, `extLst` carried as preserved
+  inner XML in schema position.
+- Package graph: every `.rels` part parses into owner-keyed
+  `packageRels` at open. Workbook rels regenerate with ids that skip
+  ids reserved by surviving carried entries (superseded
+  worksheet/styles/theme/SST entries drop out), so modeled references
+  keep source ids (`pivotCache`, `externalReference`). Sheet rels
+  merge generated hyperlink entries (`rIdH<n>`, skipping carried ids)
+  with surviving carried entries (drawing/table/comments keep source
+  ids). Root rels merge the same way (collisions remap to `rIdC<n>`).
+  Rels parts for other owners (drawings, pivot tables) regenerate
+  verbatim from the graph. Content-type Defaults and Overrides carry
+  through for parts that still ship (calcChain overrides drop with
+  the part); modeled overrides always win.
+- App props: scalar fields modeled (`XlsxAppProps`); when present the
+  writer also regenerates `HeadingPairs`/`TitlesOfParts` from the
+  sheet list. Custom props keep `vt:*` types and pids
+  (`customPropsTyped`); the string table overlays only values the
+  caller actually changed.
+
+See `tests/t_xlsx_write.nim` (60/60: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
-P2c sheet extras).
+P2c sheet extras, P2d package graph).
