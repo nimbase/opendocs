@@ -2143,6 +2143,115 @@ suite "xlsx writer W4i sparklines":
     check groups[1].sparkType == "col"
     check groups[1].sparklines[0].sqref == "C2"
 
+suite "xlsx writer W4j pivots":
+  test "addPivotTable emits cache, records, table, rels, overrides":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "Region")
+    doc.setCellStr("Sheet1", "B1", "Qty")
+    doc.setCellStr("Sheet1", "C1", "Price")
+    doc.setCellStr("Sheet1", "A2", "East")
+    doc.setCellNum("Sheet1", "B2", 3.0)
+    doc.setCellNum("Sheet1", "C2", 2.5)
+    doc.setCellStr("Sheet1", "A3", "West")
+    doc.setCellNum("Sheet1", "B3", 5.0)
+    doc.setCellNum("Sheet1", "C3", 4.0)
+    let cacheId = doc.addPivotTable("Sheet1", XlsxPivotOptions(
+      dataRange: "A1:C3", pivotRange: "E1:F3", name: "Summary",
+      rowFields: @["Region"],
+      dataFields: @[XlsxPivotDataField(field: "Qty")]))
+    check cacheId == 0
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let defXml = bytesToStr(
+      arch.readEntry("xl/pivotCache/pivotCacheDefinition1.xml"))
+    check "recordCount=\"2\"" in defXml
+    check "refreshOnLoad=\"1\"" in defXml
+    check "name=\"Region\"" in defXml
+    check "v=\"East\"" in defXml
+    check "v=\"West\"" in defXml
+    let recXml = bytesToStr(
+      arch.readEntry("xl/pivotCache/pivotCacheRecords1.xml"))
+    check "<x v=\"0\"/>" in recXml or "<x v=\"0\"></x>" in recXml or
+      "v=\"0\"" in recXml
+    let tableXml = bytesToStr(arch.readEntry("xl/pivotTables/pivotTable1.xml"))
+    check "name=\"Summary\"" in tableXml
+    check "cacheId=\"0\"" in tableXml
+    check "ref=\"E1:F3\"" in tableXml
+    check "firstHeaderRow=\"1\"" in tableXml
+    check "axis=\"axisRow\"" in tableXml
+    check "subtotal=\"sum\"" in tableXml
+    check "Sum of Qty" in tableXml
+    check "PivotStyleLight9" in tableXml
+    let wbXml = bytesToStr(arch.readEntry("xl/workbook.xml"))
+    check "pivotCaches" in wbXml
+    check "cacheId=\"0\"" in wbXml
+    let wbRels = bytesToStr(arch.readEntry("xl/_rels/workbook.xml.rels"))
+    check "pivotCacheDefinition1.xml" in wbRels
+    let srels = bytesToStr(
+      arch.readEntry("xl/worksheets/_rels/sheet1.xml.rels"))
+    check "../pivotTables/pivotTable1.xml" in srels
+    check "/pivotTable\"" in srels or "relationships/pivotTable" in srels
+    let drels = bytesToStr(
+      arch.readEntry("xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels"))
+    check "pivotCacheRecords1.xml" in drels
+    let cts = bytesToStr(arch.readEntry("[Content_Types].xml"))
+    check "pivotCacheDefinition+xml" in cts
+    check "pivotCacheRecords+xml" in cts
+    check "pivotTable+xml" in cts
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.pivotCaches.len == 1
+    check f.pivotCaches[0].cacheId == 0
+    check f.getCellValue("Sheet1", "A2") == "East"
+
+  test "addPivotTable validation and numbering":
+    var doc = newXlsxDoc()
+    doc.setCellStr("Sheet1", "A1", "Region")
+    doc.setCellStr("Sheet1", "B1", "Qty")
+    doc.setCellStr("Sheet1", "A2", "East")
+    doc.setCellStr("Sheet1", "B2", "many") # non-numeric measure
+    expect XlsxError: # sum over strings
+      discard doc.addPivotTable("Sheet1", XlsxPivotOptions(
+        dataRange: "A1:B2", pivotRange: "D1:E2",
+        rowFields: @["Region"],
+        dataFields: @[XlsxPivotDataField(field: "Region")]))
+    expect XlsxError: # unknown field
+      discard doc.addPivotTable("Sheet1", XlsxPivotOptions(
+        dataRange: "A1:B2", pivotRange: "D1:E2",
+        rowFields: @["Nope"],
+        dataFields: @[XlsxPivotDataField(field: "Qty", subtotal: "count")]))
+    expect XlsxError: # overlap with data range
+      discard doc.addPivotTable("Sheet1", XlsxPivotOptions(
+        dataRange: "A1:B2", pivotRange: "A1:B2",
+        rowFields: @["Region"],
+        dataFields: @[XlsxPivotDataField(field: "Qty", subtotal: "count")]))
+    expect XlsxError: # field used twice
+      discard doc.addPivotTable("Sheet1", XlsxPivotOptions(
+        dataRange: "A1:B2", pivotRange: "D1:E2",
+        rowFields: @["Region"],
+        dataFields: @[XlsxPivotDataField(field: "Region",
+          subtotal: "count")]))
+    # Numbering skips carried cache parts and ids.
+    doc.rawParts["xl/pivotCache/pivotCacheDefinition1.xml"] =
+      strToBytes("<carried/>")
+    doc.pivotCaches.add XlsxPivotCache(cacheId: 0, rid: "rIdCarried")
+    doc.hasPivotCaches = true
+    let cid = doc.addPivotTable("Sheet1", XlsxPivotOptions(
+      dataRange: "A1:B2", pivotRange: "D1:E2",
+      rowFields: @["Region"],
+      dataFields: @[XlsxPivotDataField(field: "Qty", subtotal: "count")]))
+    check cid == 1
+    check doc.sheets[0].pivots[0].defNum == 2
+    check doc.sheets[0].pivots[0].name == "PivotTable1"
+    let arch = openZipBytes(doc.saveXlsxBytes())
+    check arch.findEntry("xl/pivotCache/pivotCacheDefinition2.xml") >= 0
+    check arch.readEntry("xl/pivotCache/pivotCacheDefinition1.xml") ==
+      strToBytes("<carried/>")
+    # removePivotTable drops the authored pivot.
+    check doc.removePivotTable("Sheet1", "PivotTable1") == 1
+    expect XlsxError:
+      discard doc.removePivotTable("Sheet1", "PivotTable1")
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

@@ -37,7 +37,8 @@
 ## through open-edit and adds `setCellRichText`. W4g adds row/column
 ## insert/delete with structural reference rewriting. W4h adds
 ## threaded comments (reader, authoring, persons merge). W4i adds
-## sparkline groups (reader, authoring, extLst merge).
+## sparkline groups (reader, authoring, extLst merge). W4j adds
+## minimal pivot table authoring.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -172,6 +173,42 @@ type
     widthPt*: float
     heightPt*: float
 
+  XlsxPivotDataField* = object
+    ## One pivot data field (excelize `PivotTableField` data parity).
+    field*: string ## source header name
+    name*: string ## "" = auto "<Subtotal> of <field>"
+    subtotal*: string ## sum/count/average/min/max/product/countNums/stdDev/stdDevp/var/varp, "" = sum
+    numFmtId*: int ## 0 = omit
+
+  XlsxPivotOptions* = object
+    ## Pivot authoring options (subset of excelize
+    ## `PivotTableOptions`): one cache from a same-sheet range,
+    ## row/col/filter/data fields by header name, grand totals flags
+    ## (`has*` gates emission), style name ("" = PivotStyleLight9).
+    dataRange*: string
+    pivotRange*: string ## location incl. header row
+    name*: string ## "" = PivotTable<N>
+    rowFields*: seq[string]
+    colFields*: seq[string]
+    filterFields*: seq[string]
+    dataFields*: seq[XlsxPivotDataField]
+    hasRowGrandTotals*: bool
+    rowGrandTotals*: bool
+    hasColGrandTotals*: bool
+    colGrandTotals*: bool
+    styleName*: string
+
+  XlsxPivotTable* = object
+    ## One authored pivot table (generated definition/records/table
+    ## parts at save; source values read current at save time).
+    sheet*: string
+    name*: string
+    cacheId*: int
+    defNum*: int ## pivotCacheDefinition<N> / records<N> number
+    tableNum*: int ## pivotTable<N> number
+    options*: XlsxPivotOptions ## resolved (canonical ranges)
+    headers*: seq[string] ## resolved cache field names in order
+
   XlsxTableColumn* = object
     ## One table column name (authoring input; ids assign in order).
     name*: string
@@ -259,6 +296,7 @@ type
     threadedComments*: seq[XlsxThreadedComment] ## authored threaded
     sparklines*: seq[XlsxSparklineGroup] ## authored sparkline groups
       ## (carried groups stay in preserved extLst; not re-hydrated)
+    pivots*: seq[XlsxPivotTable] ## authored pivots on this sheet
     preserved*: seq[XlsxPreservedElement] ## inner-XML carry slots
 
   XlsxWriteOpts* = object
@@ -1652,6 +1690,148 @@ proc addSparklineGroup*(doc: var XlsxDoc, sheet: string,
   if group.dateRef != "":
     checkRef(group.dateRef, "addSparklineGroup")
   doc.sheets[idx].sparklines.add group
+
+proc canonRefStr(fc, fr, lc, lr: int): string ## forward (W4g section)
+
+proc nextPivotPartNum(doc: XlsxDoc, partPrefix, marker: string,
+    fieldSel: proc(t: XlsxPivotTable): int): int =
+  ## Next free pivot part number past authored tables and carried
+  ## parts/rel targets under `partPrefix` (e.g. "xl/pivotCache/").
+  var maxN = 0
+  for s in doc.sheets:
+    for p in s.pivots:
+      maxN = max(maxN, fieldSel(p))
+  for name in doc.rawParts.keys:
+    if name.startsWith(partPrefix):
+      maxN = max(maxN, partNumAfter(name, marker))
+  for owner, entries in doc.packageRels:
+    discard owner
+    for e in entries:
+      if e.target.contains(partPrefix):
+        maxN = max(maxN, partNumAfter(e.target, marker))
+  maxN + 1
+
+proc addPivotTable*(doc: var XlsxDoc, sheet: string,
+    opts: XlsxPivotOptions): int =
+  ## Author a pivot table over a same-sheet range (subset of
+  ## excelize `AddPivotTable`: row/col/filter/data fields by header
+  ## name, no filters/grouping/calculated fields). Generates cache
+  ## definition+records and table definition parts at save with
+  ## `refreshOnLoad`, so hosts rebuild layout from the source range.
+  ## Returns the assigned cacheId. Bad ranges/fields, overlaps,
+  ## duplicates, and non-numeric measure values fail loudly.
+  let idx = doc.sheetIndex(sheet)
+  if doc.sheets[idx].isChartSheet:
+    raise newException(XlsxError, "cannot add a pivot table to a chartsheet")
+  let sheetName = doc.sheets[idx].name
+  proc stripQualifier(r: string, what: string): string =
+    let bang = r.rfind('!')
+    if bang < 0: return r
+    var spec = r[0 ..< bang]
+    if spec.startsWith("'") and spec.endsWith("'") and spec.len >= 2:
+      spec = spec[1 ..< spec.len - 1].replace("''", "'")
+    if spec.cmpIgnoreCase(sheetName) != 0:
+      raise newException(XlsxError,
+        what & " must be on the pivot sheet: " & r)
+    r[bang + 1 .. ^1]
+  let dataRef = stripQualifier(opts.dataRange, "addPivotTable dataRange")
+  let pivotRef = stripQualifier(opts.pivotRange, "addPivotTable pivotRange")
+  let (dfc, dfr, dlc, dlr) = parseMergeBounds(dataRef, "addPivotTable")
+  let (pfc, pfr, plc, plr) = parseMergeBounds(pivotRef, "addPivotTable")
+  if dlr - dfr + 1 < 2:
+    raise newException(XlsxError,
+      "pivot data range needs a header row and one data row: " & dataRef)
+  if dfc <= plc and dlc >= pfc and dfr <= plr and dlr >= pfr:
+    raise newException(XlsxError,
+      "pivot table range overlaps its data range")
+  var headers: seq[string] = @[]
+  for col in dfc .. dlc:
+    let key = cellKey(col, dfr)
+    if not doc.sheets[idx].cells.hasKey(key) or
+        doc.sheets[idx].cells[key].kind != wckString or
+        doc.sheets[idx].cells[key].strVal == "":
+      raise newException(XlsxError,
+        "pivot header cell must be a non-empty string: " &
+        joinCellName(col, dfr))
+    let hn = doc.sheets[idx].cells[key].strVal
+    for existing in headers:
+      if existing.cmpIgnoreCase(hn) == 0:
+        raise newException(XlsxError, "duplicate pivot header: " & hn)
+    headers.add hn
+  proc fieldIndex(name: string): int =
+    for i, hn in headers:
+      if hn.cmpIgnoreCase(name) == 0: return i
+    raise newException(XlsxError, "unknown pivot field: " & name)
+  if opts.dataFields.len == 0:
+    raise newException(XlsxError, "pivot table needs data fields")
+  var usedFields = initTable[int, bool]()
+  proc claimField(name: string) =
+    let fi = fieldIndex(name)
+    if usedFields.hasKey(fi):
+      raise newException(XlsxError, "pivot field used twice: " & name)
+    usedFields[fi] = true
+  for nm in opts.rowFields: claimField(nm)
+  for nm in opts.colFields: claimField(nm)
+  for nm in opts.filterFields: claimField(nm)
+  const numericSubs = ["sum", "average", "min", "max", "product",
+    "countnums", "stddev", "stddevp", "var", "varp"]
+  const allSubs = ["sum", "count", "average", "min", "max", "product",
+    "countnums", "stddev", "stddevp", "var", "varp"]
+  for df in opts.dataFields:
+    claimField(df.field)
+    let sub = (if df.subtotal == "": "sum" else: df.subtotal.toLowerAscii())
+    if sub notin allSubs:
+      raise newException(XlsxError, "unknown pivot subtotal: " & df.subtotal)
+    if sub in numericSubs:
+      let fi = fieldIndex(df.field)
+      let col = dfc + fi
+      for row in dfr + 1 .. dlr:
+        let key = cellKey(col, row)
+        if not doc.sheets[idx].cells.hasKey(key): continue
+        let cell = doc.sheets[idx].cells[key]
+        if cell.kind == wckString and cell.strVal != "":
+          raise newException(XlsxError,
+            "pivot data field " & df.field &
+            " needs numeric values: " & joinCellName(col, row))
+        if cell.kind == wckBool or cell.kind == wckError:
+          raise newException(XlsxError,
+            "pivot data field " & df.field &
+            " needs numeric values: " & joinCellName(col, row))
+  let defNum = doc.nextPivotPartNum("xl/pivotCache/pivotCacheDefinition",
+    "pivotCacheDefinition", proc(t: XlsxPivotTable): int = t.defNum)
+  let tableNum = doc.nextPivotPartNum("xl/pivotTables/pivotTable",
+    "pivotTable", proc(t: XlsxPivotTable): int = t.tableNum)
+  var cacheId = 0
+  for pc in doc.pivotCaches:
+    cacheId = max(cacheId, pc.cacheId + 1)
+  for s in doc.sheets:
+    for p in s.pivots:
+      cacheId = max(cacheId, p.cacheId + 1)
+  var stored = opts
+  stored.dataRange = canonRefStr(dfc, dfr, dlc, dlr)
+  stored.pivotRange = canonRefStr(pfc, pfr, plc, plr)
+  let pname = if stored.name != "": stored.name else: "PivotTable" & $tableNum
+  for s in doc.sheets:
+    for p in s.pivots:
+      if p.name.cmpIgnoreCase(pname) == 0:
+        raise newException(XlsxError, "duplicate pivot table name: " & pname)
+  stored.name = pname
+  doc.sheets[idx].pivots.add XlsxPivotTable(sheet: doc.sheets[idx].name,
+    name: pname, cacheId: cacheId, defNum: defNum, tableNum: tableNum,
+    options: stored, headers: headers)
+  cacheId
+
+proc removePivotTable*(doc: var XlsxDoc, sheet, name: string): int =
+  ## Remove one authored pivot table by name from a sheet. Carried
+  ## pivots are not removable here (their parts ride verbatim).
+  let idx = doc.sheetIndex(sheet)
+  var kept: seq[XlsxPivotTable] = @[]
+  for p in doc.sheets[idx].pivots:
+    if p.name.cmpIgnoreCase(name) != 0: kept.add p
+  result = doc.sheets[idx].pivots.len - kept.len
+  if result == 0:
+    raise newException(XlsxError, "no such authored pivot table: " & name)
+  doc.sheets[idx].pivots = kept
 
 # ------------------------------------------------------- W3: styles
 
@@ -3587,6 +3767,214 @@ proc buildSparklineExtLst(s: XlsxWSheet): string =
     groupsNode.children.add sparklineGroupNode(g)
   toXml(root)
 
+proc authoredPivots(doc: XlsxDoc): seq[XlsxPivotTable] =
+  ## All authored pivots in workbook (sheet, then authoring) order.
+  for s in doc.sheets:
+    for p in s.pivots:
+      result.add p
+
+proc pivotCellVal(doc: XlsxDoc, si, col, row: int): tuple[kind, text: string] =
+  ## Cache-source typed value for one builder cell (m = blank).
+  let key = cellKey(col, row)
+  if not doc.sheets[si].cells.hasKey(key):
+    return ("m", "")
+  let cell = doc.sheets[si].cells[key]
+  case cell.kind
+  of wckString: ("s", cell.strVal)
+  of wckNumber: ("n", cell.numRaw)
+  of wckBool: ("b", if cell.boolVal: "1" else: "0")
+  of wckDate: ("n", excelFloatStr(cell.dateSerial))
+  of wckError: ("e", cell.errText)
+  of wckFormula:
+    if cell.cachedKind == "str" or
+        (cell.cachedKind == "" and cell.cachedIsStr):
+      ("s", cell.cachedVal)
+    elif cell.cachedKind == "b":
+      ("b", cell.cachedVal)
+    elif cell.cachedKind == "e":
+      ("e", cell.cachedVal)
+    elif cell.cachedVal != "":
+      ("n", cell.cachedVal)
+    else:
+      ("m", "")
+
+proc buildPivotParts(doc: XlsxDoc, si: int, piv: XlsxPivotTable): tuple[
+    defPath, recPath, tablePath: string, defData, recData,
+    tableData: seq[byte]] =
+  ## Cache definition/records and table definition bytes for one
+  ## authored pivot, read from current builder cells at save time.
+  const mainNs = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+  const relNsOff = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  let (dfc, dfr, dlc, dlr) = parseMergeBounds(piv.options.dataRange, "pivot")
+  let nFields = piv.headers.len
+  let nRows = dlr - dfr
+  var fieldItems: seq[seq[tuple[kind, text: string]]] = @[]
+  var fieldIndex: seq[Table[string, int]] = @[]
+  for fi in 0 ..< nFields:
+    var items: seq[tuple[kind, text: string]] = @[]
+    var index = initTable[string, int]()
+    for row in dfr + 1 .. dlr:
+      let (kind, text) = pivotCellVal(doc, si, dfc + fi, row)
+      if kind == "m": continue
+      let k = kind & ":" & text
+      if not index.hasKey(k):
+        index[k] = items.len
+        items.add (kind, text)
+    fieldItems.add items
+    fieldIndex.add index
+  # Cache definition.
+  var cacheFieldNodes: seq[XmlNode] = @[]
+  for fi, hn in piv.headers:
+    var itemNodes: seq[XmlNode] = @[]
+    for (kind, text) in fieldItems[fi]:
+      itemNodes.add xel(kind, @[], xattrsOf(@[("v", text)]))
+    cacheFieldNodes.add xel("cacheField", @[
+      xel("sharedItems", itemNodes)
+      ], xattrsOf(@[("name", hn), ("numFmtId", "0")]))
+  let defRoot = xel("pivotCacheDefinition", @[
+    xel("cacheSource", @[
+      xel("worksheetSource", @[], xattrsOf(@[
+        ("ref", piv.options.dataRange), ("sheet", piv.sheet)]))
+      ], xattrsOf(@[("type", "worksheet")])),
+    xel("cacheFields", cacheFieldNodes,
+      xattrsOf(@[("count", $nFields)]))
+    ], xattrsOf(@[
+      ("xmlns", mainNs), ("xmlns:r", relNsOff), ("r:id", "rId1"),
+      ("recordCount", $nRows), ("refreshOnLoad", "1"),
+      ("saveData", "1")]))
+  # Cache records.
+  var recordNodes: seq[XmlNode] = @[]
+  for row in dfr + 1 .. dlr:
+    var cells: seq[XmlNode] = @[]
+    for fi in 0 ..< nFields:
+      let (kind, text) = pivotCellVal(doc, si, dfc + fi, row)
+      if kind == "m":
+        cells.add xel("m")
+      else:
+        cells.add xel("x", @[], xattrsOf(@[
+          ("v", $fieldIndex[fi][kind & ":" & text])]))
+    recordNodes.add xel("r", cells)
+  let recRoot = xel("pivotCacheRecords", recordNodes,
+    xattrsOf(@[("xmlns", mainNs)]))
+  # Table definition.
+  proc fieldIdxOf(name: string): int =
+    for i, hn in piv.headers:
+      if hn.cmpIgnoreCase(name) == 0: return i
+    -1
+  var pivotFieldNodes: seq[XmlNode] = @[]
+  for fi in 0 ..< nFields:
+    var attrs = initOrderedTable[string, string]()
+    var role = ""
+    for nm in piv.options.rowFields:
+      if fieldIdxOf(nm) == fi: role = "axisRow"
+    for nm in piv.options.colFields:
+      if fieldIdxOf(nm) == fi: role = "axisCol"
+    for nm in piv.options.filterFields:
+      if fieldIdxOf(nm) == fi: role = "axisPage"
+    var isData = false
+    for df in piv.options.dataFields:
+      if fieldIdxOf(df.field) == fi: isData = true
+    if role != "":
+      attrs["axis"] = role
+      attrs["sortType"] = "manual"
+      if role != "axisPage":
+        attrs["outline"] = "1"
+        attrs["subtotalTop"] = "0"
+    elif isData:
+      attrs["defaultSubtotal"] = "0"
+    attrs["showAll"] = "0"
+    pivotFieldNodes.add xel("pivotField", @[], attrs)
+  var tableChildren: seq[XmlNode] = @[]
+  let (pfc, pfr, plc, plr) = parseMergeBounds(piv.options.pivotRange, "pivot")
+  let firstHeader = 1 + piv.options.filterFields.len
+  let firstDataRow = firstHeader + 1 + (if piv.options.colFields.len > 0: 1 else: 0)
+  let firstDataCol = piv.options.rowFields.len
+  tableChildren.add xel("location", @[], xattrsOf(@[
+    ("ref", canonRefStr(pfc, pfr, plc, plr)),
+    ("firstHeaderRow", $firstHeader),
+    ("firstDataRow", $firstDataRow),
+    ("firstDataCol", $firstDataCol)]))
+  tableChildren.add xel("pivotFields", pivotFieldNodes,
+    xattrsOf(@[("count", $nFields)]))
+  if piv.options.rowFields.len > 0:
+    var rfNodes: seq[XmlNode] = @[]
+    for nm in piv.options.rowFields:
+      rfNodes.add xel("field", @[], xattrsOf(@[("x", $fieldIdxOf(nm))]))
+    tableChildren.add xel("rowFields", rfNodes,
+      xattrsOf(@[("count", $rfNodes.len)]))
+  let multiData = piv.options.dataFields.len > 1
+  if piv.options.colFields.len > 0 or multiData:
+    var cfNodes: seq[XmlNode] = @[]
+    for nm in piv.options.colFields:
+      cfNodes.add xel("field", @[], xattrsOf(@[("x", $fieldIdxOf(nm))]))
+    if multiData:
+      cfNodes.add xel("field", @[], xattrsOf(@[("x", "-2")]))
+    tableChildren.add xel("colFields", cfNodes,
+      xattrsOf(@[("count", $cfNodes.len)]))
+  if piv.options.filterFields.len > 0:
+    var pfNodes: seq[XmlNode] = @[]
+    for nm in piv.options.filterFields:
+      pfNodes.add xel("pageField", @[],
+        xattrsOf(@[("fld", $fieldIdxOf(nm))]))
+    tableChildren.add xel("pageFields", pfNodes,
+      xattrsOf(@[("count", $pfNodes.len)]))
+  var dfNodes: seq[XmlNode] = @[]
+  for df in piv.options.dataFields:
+    var sub = if df.subtotal == "": "sum" else: df.subtotal.toLowerAscii()
+    if sub == "countnums": sub = "countNums"
+    elif sub == "stddevp": sub = "stdDevp"
+    elif sub == "stddev": sub = "stdDev"
+    elif sub == "varp": sub = "varp"
+    let dname = if df.name != "": df.name
+      else:
+        var cap = sub
+        if cap.len > 0:
+          cap[0] = chr(ord(cap[0]) - 32)
+        cap & " of " & df.field
+    var dattrs = xattrsOf(@[
+      ("name", dname), ("fld", $fieldIdxOf(df.field)),
+      ("subtotal", sub), ("baseField", "0"), ("baseItem", "0")])
+    if df.numFmtId != 0: dattrs["numFmtId"] = $df.numFmtId
+    dfNodes.add xel("dataField", @[], dattrs)
+  tableChildren.add xel("dataFields", dfNodes,
+    xattrsOf(@[("count", $dfNodes.len)]))
+  tableChildren.add xel("pivotTableStyleInfo", @[], xattrsOf(@[
+    ("name", if piv.options.styleName != "": piv.options.styleName
+      else: "PivotStyleLight9"),
+    ("showRowHeaders", "1"), ("showColHeaders", "1"),
+    ("showRowStripes", "0"), ("showColStripes", "0")]))
+  var tAttrs = xattrsOf(@[
+    ("xmlns", mainNs), ("xmlns:r", relNsOff),
+    ("name", piv.name), ("cacheId", $piv.cacheId),
+    ("dataCaption", "Values")])
+  if piv.options.hasRowGrandTotals:
+    tAttrs["rowGrandTotals"] = if piv.options.rowGrandTotals: "1" else: "0"
+  if piv.options.hasColGrandTotals:
+    tAttrs["colGrandTotals"] = if piv.options.colGrandTotals: "1" else: "0"
+  let tableRoot = xel("pivotTableDefinition", tableChildren, tAttrs)
+  result.defPath = "xl/pivotCache/pivotCacheDefinition" & $piv.defNum & ".xml"
+  result.recPath = "xl/pivotCache/pivotCacheRecords" & $piv.defNum & ".xml"
+  result.tablePath = "xl/pivotTables/pivotTable" & $piv.tableNum & ".xml"
+  result.defData = drawingBytesOf(commentsXmlDecl & toXml(defRoot))
+  result.recData = drawingBytesOf(commentsXmlDecl & toXml(recRoot))
+  result.tableData = drawingBytesOf(commentsXmlDecl & toXml(tableRoot))
+
+proc pivotRelIds(doc: XlsxDoc, s: XlsxWSheet): seq[string] =
+  ## `rIdPT<n>` sheet rel ids for authored pivots in sheet order.
+  var used = sheetUsedRelIds(doc, s)
+  for t in s.tables:
+    discard t
+  var counter = 1
+  for p in s.pivots:
+    discard p
+    var id = "rIdPT" & $counter
+    while used.hasKey(id):
+      inc counter
+      id = "rIdPT" & $counter
+    used[id] = true
+    inc counter
+    result.add id
+
 proc writeSheetXml(e: var XlsxEmit, doc: var XlsxDoc, si: int) =
   let s = doc.sheets[si]
   e.decl()
@@ -4012,7 +4400,7 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
   let kept = sheetKeptRels(doc, s)
   if ext.len == 0 and kept.len == 0 and s.tables.len == 0 and
       s.pictures.len == 0 and s.comments.len == 0 and
-      s.threadedComments.len == 0: return false
+      s.threadedComments.len == 0 and s.pivots.len == 0: return false
   e.decl()
   e.openTag("Relationships",
     xlsxAttr("xmlns",
@@ -4032,6 +4420,12 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
       xlsxAttr("Id", tIds[i]) &
       xlsxAttr("Type", relNs & "/table") &
       xlsxAttr("Target", "../tables/table" & $t.partNum & ".xml"))
+  let pIds = pivotRelIds(doc, s)
+  for i, p in s.pivots:
+    e.emptyTag("Relationship",
+      xlsxAttr("Id", pIds[i]) &
+      xlsxAttr("Type", relNs & "/pivotTable") &
+      xlsxAttr("Target", "../pivotTables/pivotTable" & $p.tableNum & ".xml"))
   if s.pictures.len > 0:
     let (dfound, _) = carriedDrawingPath(doc, s)
     if not dfound:
@@ -4485,7 +4879,7 @@ proc chartFullPath(s: XlsxWSheet): string =
   else: "xl/chartsheets/sheet" & $s.sheetId & ".xml"
 
 proc workbookRelPlan(doc: XlsxDoc): tuple[sheetIds: seq[string],
-    entries: seq[XlsxRelEntry]] =
+    entries: seq[XlsxRelEntry], pivotIds: seq[string]] =
   ## Generated workbook relationships plus surviving carried ones.
   ## Superseded carried entries (worksheets/styles/theme/SST that the
   ## writer regenerates) drop out; the rest keep their source ids so
@@ -4537,6 +4931,12 @@ proc workbookRelPlan(doc: XlsxDoc): tuple[sheetIds: seq[string],
     result.entries.add XlsxRelEntry(id: allocRelId(used, counter),
       target: ptarget,
       relType: "http://schemas.microsoft.com/office/2017/10/relationships/person")
+  for p in authoredPivots(doc):
+    let pid = allocRelId(used, counter)
+    result.pivotIds.add pid
+    result.entries.add XlsxRelEntry(id: pid,
+      target: "pivotCache/pivotCacheDefinition" & $p.defNum & ".xml",
+      relType: relNs & "/pivotCacheDefinition")
   for entry in kept:
     result.entries.add entry
 
@@ -4746,14 +5146,19 @@ proc writeWorkbookXml(e: var XlsxEmit, doc: XlsxDoc) =
   e.emptyTag("calcPr", cattrs)
   e.writePreservedWorkbook(doc, "oleSize")
   e.writePreservedWorkbook(doc, "customWorkbookViews")
-  if doc.hasPivotCaches:
-    if doc.pivotCaches.len == 0:
+  let authoredPivs = authoredPivots(doc)
+  if doc.hasPivotCaches or authoredPivs.len > 0:
+    if doc.pivotCaches.len == 0 and authoredPivs.len == 0:
       e.emptyTag("pivotCaches")
     else:
       e.openTag("pivotCaches")
       for pc in doc.pivotCaches:
         e.emptyTag("pivotCache",
           xlsxAttr("cacheId", $pc.cacheId) & xlsxAttr("r:id", pc.rid))
+      for i, p in authoredPivs:
+        e.emptyTag("pivotCache",
+          xlsxAttr("cacheId", $p.cacheId) &
+          xlsxAttr("r:id", relPlan.pivotIds[i]))
       e.closeTag("pivotCaches")
   e.writePreservedWorkbook(doc, "smartTagPr")
   e.writePreservedWorkbook(doc, "smartTagTypes")
@@ -4926,6 +5331,23 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
       xlsxAttr("PartName", "/" & personsFullPath(doc)) &
       xlsxAttr("ContentType", "application/vnd.ms-excel.person+xml"))
   for s in doc.sheets:
+    for p in s.pivots:
+      e.emptyTag("Override",
+        xlsxAttr("PartName",
+          "/xl/pivotCache/pivotCacheDefinition" & $p.defNum & ".xml") &
+        xlsxAttr("ContentType",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"))
+      e.emptyTag("Override",
+        xlsxAttr("PartName",
+          "/xl/pivotCache/pivotCacheRecords" & $p.defNum & ".xml") &
+        xlsxAttr("ContentType",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"))
+      e.emptyTag("Override",
+        xlsxAttr("PartName",
+          "/xl/pivotTables/pivotTable" & $p.tableNum & ".xml") &
+        xlsxAttr("ContentType",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"))
+  for s in doc.sheets:
     for t in s.tables:
       e.emptyTag("Override",
         xlsxAttr("PartName", "/xl/tables/table" & $t.partNum & ".xml") &
@@ -4966,6 +5388,12 @@ proc writeContentTypes(e: var XlsxEmit, doc: XlsxDoc) =
       modeledParts["xl/worksheets/sheet" & $s.sheetId & ".xml"] = true
     for t in s.tables:
       modeledParts["xl/tables/table" & $t.partNum & ".xml"] = true
+    for p in s.pivots:
+      modeledParts["xl/pivotCache/pivotCacheDefinition" &
+        $p.defNum & ".xml"] = true
+      modeledParts["xl/pivotCache/pivotCacheRecords" &
+        $p.defNum & ".xml"] = true
+      modeledParts["xl/pivotTables/pivotTable" & $p.tableNum & ".xml"] = true
     if s.pictures.len > 0 and not s.isChartSheet:
       let (dfound, _) = carriedDrawingPath(doc, s)
       if not dfound:
@@ -5265,6 +5693,25 @@ proc buildParts(doc: var XlsxDoc, e: var XlsxEmit):
   if doc.persons.len > 0:
     let builtP = buildPersonsPart(doc)
     result.add (builtP.path, builtP.data)
+  for si2, s in doc.sheets:
+    for p in s.pivots:
+      let parts = buildPivotParts(doc, si2, p)
+      result.add (parts.defPath, parts.defData)
+      e.decl()
+      e.openTag("Relationships",
+        xlsxAttr("xmlns",
+          "http://schemas.openxmlformats.org/package/2006/relationships"))
+      e.emptyTag("Relationship",
+        xlsxAttr("Id", "rId1") &
+        xlsxAttr("Type",
+          "http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords") &
+        xlsxAttr("Target", "pivotCacheRecords" & $p.defNum & ".xml"))
+      e.closeTag("Relationships")
+      result.add ("xl/pivotCache/_rels/pivotCacheDefinition" &
+        $p.defNum & ".xml.rels", e.toBytes())
+      e.clear()
+      result.add (parts.recPath, parts.recData)
+      result.add (parts.tablePath, parts.tableData)
   # Carried rels parts for owners the writer does not regenerate
   # (drawings, pivot tables, comments, ...): verbatim from the
   # package graph, keyed by owner part path.

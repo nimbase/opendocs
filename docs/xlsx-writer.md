@@ -424,11 +424,28 @@ instead of dropping:
   read through `getSparklines` on the source and ride in preserved
   `extLst`.
 
-See `tests/t_xlsx_write.nim` (90/90: W1 cells, W2 extras, W3 styles,
+## W4j pivots
+
+- `addPivotTable(doc, sheet, XlsxPivotOptions): cacheId` authors a
+  minimal pivot (documented subset of excelize `AddPivotTable`):
+  same-sheet data range with string headers, row/col/filter fields
+  by header name, data fields (sum/count/average/min/max/product/
+  countNums/stdDev/stdDevp/var/varp with numeric validation), grand
+  total flags, style name. Cache fields/records generate from
+  current builder cells at save (blanks as `<m/>`, values through
+  sharedItems), definition carries `refreshOnLoad="1"` so hosts
+  rebuild layout. No value filters, grouping, or calculated fields.
+- Parts: pivotCacheDefinition + records (numbering and cacheIds skip
+  carried), pivotTable definition, workbook `/pivotCacheDefinition`
+  rel, sheet `/pivotTable` rel, definition rels to records, and
+  content-type overrides. `removePivotTable` drops authored pivots
+  by name. Carried pivots preserve verbatim (P2c/P2d).
+
+See `tests/t_xlsx_write.nim` (92/92: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
 P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets,
 W4b array formulas, W4c tables, W4d pictures, W4e comments,
 W4f rich text, W4g insert/delete, W4h threaded comments,
-W4i sparklines).
+W4i sparklines, W4j pivots).
