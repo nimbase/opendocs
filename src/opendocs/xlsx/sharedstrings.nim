@@ -8,11 +8,20 @@
 ## Ports of excelize `sharedStringsReader` and `xlsxSI.String()`.
 
 proc siText(si: XmlNode): string =
-  ## Plain text of one `si`: direct `t` plus every rich-run `r/t`.
-  ## (Phonetic `rPh` runs are pronunciation hints, not cell text.)
-  for t in childElemsL(si, "t"): result.add childText(t)
-  for r in childElemsL(si, "r"):
-    for t in childElemsL(r, "t"): result.add childText(t)
+  ## Plain text of one `si` in document order: direct `t` children
+  ## and every rich-run `r/t` as encountered. (Phonetic `rPh` runs are
+  ## pronunciation hints, not cell text.)
+  if si == nil or si.kind != xnElement: return ""
+  for child in si.children:
+    if child.kind != xnElement: continue
+    case localName(child.tag)
+    of "t":
+      result.add childText(child)
+    of "r":
+      for t in childElemsL(child, "t"):
+        result.add childText(t)
+    else:
+      discard
 
 proc sharedStrings*(f: XlsxFile): seq[string] =
   ## All shared strings in index order, loaded once. A missing

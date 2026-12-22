@@ -33,7 +33,8 @@
 ## W4b adds array/dataTable formula preservation and authoring.
 ## W4c adds table (ListObject) authoring. W4d adds picture authoring
 ## with carried-drawing merge. W4e adds legacy comment authoring
-## with carried comments/VML merge.
+## with carried comments/VML merge. W4f preserves rich-text runs
+## through open-edit and adds `setCellRichText`.
 ##
 ## Model mirrors `docx/writer`: `XlsxDoc` owns every modeled value,
 ## `buildPackage` regenerates modeled parts, `rawParts` re-emit
@@ -64,7 +65,7 @@
 ## - Open-edit normalizations (all documented in `hydrateCell`): numbers
 ##   keep stored text verbatim; `t="d"` ISO dates become serials
 ##   (excelize `getCellDate` parity); bools coerce on `"1"`; rich-text
-##   runs flatten to plain text; shared formulas flatten to plain
+##   runs preserve (phonetic runs do not); shared formulas flatten to plain
 ##   formulas with per-cell cached values; array/dataTable formulas
 ##   keep type/ref on the anchor cell; chartsheets carry verbatim;
 ##   `xl/calcChain.xml` is always dropped (hosts recompute on load).
@@ -102,7 +103,9 @@ type
     ## writes 0 (the single default xf).
     styleIdx*: int ## `cellXfs` index, 0 = unstyled default
     case kind*: XlsxCellKind
-    of wckString: strVal*: string
+    of wckString:
+      strVal*: string
+      runs*: seq[XlsxRichRun] ## rich runs, empty = plain string
     of wckNumber: numRaw*: string ## preformatted (`$int` exact, floats 15-digit)
     of wckBool: boolVal*: bool
     of wckDate: dateSerial*: float
@@ -286,6 +289,7 @@ type
     sheetIdx*: Table[string, int] ## lowercased name -> sheets index
     sst*: seq[string]
     sstIndex*: Table[string, int]
+    sstRuns*: Table[int, seq[XlsxRichRun]] ## rich entries by SST index
     sstTotal*: int ## total string-cell references (spec `count`)
     date1904*: bool
     coreProps*: XlsxDocProps
@@ -479,6 +483,7 @@ proc newXlsxDoc*(date1904 = false): XlsxDoc =
   result = XlsxDoc(date1904: date1904,
     sheetIdx: initTable[string, int](),
     sstIndex: initTable[string, int](),
+    sstRuns: initTable[int, seq[XlsxRichRun]](),
     customProps: initTable[string, string](),
     styleNumFmtIds: initTable[string, int](),
     packageRels: initTable[string, seq[XlsxRelEntry]](),
@@ -546,6 +551,40 @@ proc internString(doc: var XlsxDoc, value: string): int =
   doc.sst.add v
   doc.sstIndex[v] = result
 
+proc truncateRichRuns(runs: seq[XlsxRichRun]): seq[XlsxRichRun] =
+  ## Cumulative `MaxCellChars` truncation across runs (UTF-16 units).
+  var remaining = MaxCellChars
+  for run in runs:
+    if remaining <= 0: break
+    var r = run
+    r.text = truncateUtf16(r.text, remaining)
+    remaining -= utf16Units(r.text)
+    result.add r
+
+proc runsPlainText(runs: seq[XlsxRichRun]): string =
+  for r in runs:
+    result.add r.text
+
+proc isPlainRuns(runs: seq[XlsxRichRun]): bool =
+  ## True when runs carry no formatting worth preserving as rich SST.
+  runs.len == 0 or (runs.len == 1 and not runs[0].hasFont)
+
+proc internRich(doc: var XlsxDoc, runsIn: seq[XlsxRichRun]): int =
+  ## Rich SST intern: dedupe by structural run equality against rich
+  ## entries; plain-normalizing runs delegate to `internString`.
+  ## Caller owns `sstTotal` accounting (like `internString` callers).
+  let runs = truncateRichRuns(runsIn)
+  let plain = runsPlainText(runs)
+  if isPlainRuns(runs):
+    return doc.internString(plain)
+  for idx, existing in doc.sstRuns.pairs:
+    if existing == runs and idx < doc.sst.len and doc.sst[idx] == plain:
+      return idx
+  result = doc.sst.len
+  doc.sst.add plain
+  doc.sstIndex[plain] = result
+  doc.sstRuns[result] = runs
+
 proc putCell(doc: var XlsxDoc, sheet, cellRef: string, cell: XlsxWCell) =
   let idx = doc.sheetIndex(sheet)
   if doc.sheets[idx].isChartSheet:
@@ -560,6 +599,22 @@ proc setCellStr*(doc: var XlsxDoc, sheet, cellRef, value: string) =
   discard doc.internString(t)
   inc doc.sstTotal
   doc.putCell(sheet, cellRef, XlsxWCell(kind: wckString, strVal: t))
+
+proc setCellRichText*(doc: var XlsxDoc, sheet, cellRef: string,
+    runs: seq[XlsxRichRun]) =
+  ## Rich-text string cell (per-run fonts; runs reuse the reader
+  ## model so `getCellRichText` round-trips). Empty run lists and
+  ## empty total text fail loudly; use `setCellStr` for plain cells.
+  if runs.len == 0:
+    raise newException(XlsxError, "rich text runs are empty")
+  let norm = truncateRichRuns(runs)
+  let plain = runsPlainText(norm)
+  if plain == "":
+    raise newException(XlsxError, "rich text is empty")
+  discard doc.internRich(norm)
+  inc doc.sstTotal
+  doc.putCell(sheet, cellRef, XlsxWCell(kind: wckString, strVal: plain,
+    runs: norm))
 
 proc setCellNum*(doc: var XlsxDoc, sheet, cellRef: string, value: float) =
   ## Numeric cell (15-significant-digit `formatCellFloat` form).
@@ -1959,7 +2014,10 @@ proc writeCell(e: var XlsxEmit, doc: var XlsxDoc, col, row: int,
   if cell.styleIdx > 0: base.add xlsxAttr("s", $cell.styleIdx)
   case cell.kind
   of wckString:
-    let idx = doc.internString(cell.strVal)
+    let idx = if cell.runs.len > 0 and not isPlainRuns(cell.runs):
+      doc.internRich(cell.runs)
+    else:
+      doc.internString(cell.strVal)
     e.openTag("c", base & xlsxAttr("t", "s"))
     e.elemNode("v", $idx)
     e.closeTag("c")
@@ -3138,6 +3196,39 @@ proc writeSheetRelsXml(e: var XlsxEmit, doc: XlsxDoc,
   e.closeTag("Relationships")
   true
 
+proc writeRichTextElem(e: var XlsxEmit, text: string) =
+  ## One `<t>` element with preserve handling (SST plain + runs).
+  if needsPreserve(text):
+    e.openTag("t", xlsxAttr("xml:space", "preserve"))
+  else:
+    e.openTag("t")
+  e.textNode(text)
+  e.closeTag("t")
+
+proc writeRichRunFont(e: var XlsxEmit, ft: XlsxFont) =
+  ## One `rPr` element in CT_RPr child order (reader `parseRPr`
+  ## inverse). Color prefers the raw spec (theme/indexed lossless).
+  e.openTag("rPr")
+  if ft.name != "": e.emptyTag("rFont", xlsxAttr("val", ft.name))
+  if ft.hasCharset: e.emptyTag("charset", xlsxAttr("val", $ft.charset))
+  if ft.hasFamily: e.emptyTag("family", xlsxAttr("val", $ft.family))
+  if ft.bold: e.emptyTag("b")
+  if ft.italic: e.emptyTag("i")
+  if ft.strike: e.emptyTag("strike")
+  if ft.outline: e.emptyTag("outline")
+  if ft.shadow: e.emptyTag("shadow")
+  if ft.condense: e.emptyTag("condense")
+  if ft.extend: e.emptyTag("extend")
+  discard e.writeColorElem("color", ft.colorSpec, ft.color)
+  if ft.size != 0.0: e.emptyTag("sz", xlsxAttr("val", $ft.size))
+  if ft.underline != "":
+    if ft.underline == "single": e.emptyTag("u")
+    else: e.emptyTag("u", xlsxAttr("val", ft.underline))
+  if ft.vertAlign != "":
+    e.emptyTag("vertAlign", xlsxAttr("val", ft.vertAlign))
+  if ft.scheme != "": e.emptyTag("scheme", xlsxAttr("val", ft.scheme))
+  e.closeTag("rPr")
+
 proc writeSharedStringsXml(e: var XlsxEmit, doc: XlsxDoc) =
   e.decl()
   e.openTag("sst",
@@ -3145,14 +3236,20 @@ proc writeSharedStringsXml(e: var XlsxEmit, doc: XlsxDoc) =
       "http://schemas.openxmlformats.org/spreadsheetml/2006/main") &
     xlsxAttr("count", $doc.sstTotal) &
     xlsxAttr("uniqueCount", $doc.sst.len))
-  for s in doc.sst:
+  for idx, s in doc.sst:
     e.openTag("si")
-    if needsPreserve(s):
-      e.openTag("t", xlsxAttr("xml:space", "preserve"))
+    let runs = doc.sstRuns.getOrDefault(idx)
+    if runs.len == 0 or isPlainRuns(runs):
+      e.writeRichTextElem(s)
     else:
-      e.openTag("t")
-    e.textNode(s)
-    e.closeTag("t")
+      for run in runs:
+        if run.hasFont:
+          e.openTag("r")
+          e.writeRichRunFont(run.font)
+          e.writeRichTextElem(run.text)
+          e.closeTag("r")
+        else:
+          e.writeRichTextElem(run.text)
     e.closeTag("si")
   e.closeTag("sst")
 
@@ -4411,8 +4508,8 @@ proc saveXlsx*(doc: var XlsxDoc, path: string,
 proc hydrateCell(doc: var XlsxDoc, f: XlsxFile, sheet: string, c: Cell) =
   ## One reader cell into the builder. Plain values copy verbatim
   ## (numbers keep their stored text, no `formatCellFloat` pass);
-  ## shared/inline strings resolve to plain text (rich runs flatten,
-  ## `siText` parity); `t="d"` ISO dates normalize to serials (excelize
+  ## shared/inline strings keep rich runs when present (plain text
+  ## otherwise); `t="d"` ISO dates normalize to serials (excelize
   ## `getCellDate` parity); shared formulas flatten to plain formulas
   ## with per-cell cached values (the anchor translation is already the
   ## computed text); array/dataTable formulas keep type/ref (and
@@ -4483,15 +4580,34 @@ proc hydrateCell(doc: var XlsxDoc, f: XlsxFile, sheet: string, c: Cell) =
         except XlsxError as err:
           raise newException(XlsxError,
             "cannot resolve string in " & sheet & "!" & r & ": " & err.msg)
-      let t = truncateUtf16(text, MaxCellChars)
+      discard f.sharedStrings()
+      let runs = if idx >= 0 and idx < f.sstNodes.len:
+        richRunsOf(f, f.sstNodes[idx])
+      else: @[]
+      if runs.len == 0 or isPlainRuns(runs):
+        let t = truncateUtf16(text, MaxCellChars)
+        discard doc.internString(t)
+        inc doc.sstTotal
+        put XlsxWCell(kind: wckString, styleIdx: c.styleIdx, strVal: t)
+      else:
+        let norm = truncateRichRuns(runs)
+        discard doc.internRich(norm)
+        inc doc.sstTotal
+        put XlsxWCell(kind: wckString, styleIdx: c.styleIdx,
+          strVal: runsPlainText(norm), runs: norm)
+  of ctyInlineString:
+    let runs = richRunsOf(f, c.isNode)
+    if runs.len == 0 or isPlainRuns(runs):
+      let t = truncateUtf16(c.inlineText, MaxCellChars)
       discard doc.internString(t)
       inc doc.sstTotal
       put XlsxWCell(kind: wckString, styleIdx: c.styleIdx, strVal: t)
-  of ctyInlineString:
-    let t = truncateUtf16(c.inlineText, MaxCellChars)
-    discard doc.internString(t)
-    inc doc.sstTotal
-    put XlsxWCell(kind: wckString, styleIdx: c.styleIdx, strVal: t)
+    else:
+      let norm = truncateRichRuns(runs)
+      discard doc.internRich(norm)
+      inc doc.sstTotal
+      put XlsxWCell(kind: wckString, styleIdx: c.styleIdx,
+        strVal: runsPlainText(norm), runs: norm)
   of ctyBool:
     put XlsxWCell(kind: wckBool, styleIdx: c.styleIdx,
       boolVal: c.raw == "1")
@@ -4523,6 +4639,7 @@ proc openXlsxForEditBytes*(data: seq[byte],
     result = XlsxDoc(date1904: f.date1904,
       sheetIdx: initTable[string, int](),
       sstIndex: initTable[string, int](),
+    sstRuns: initTable[int, seq[XlsxRichRun]](),
       customProps: initTable[string, string](),
       styleNumFmtIds: initTable[string, int](),
       packageRels: initTable[string, seq[XlsxRelEntry]](),

@@ -366,9 +366,22 @@ instead of dropping:
   ref, text) via the sheet `/comments` rel. Threaded comments are
   not read or authored.
 
-See `tests/t_xlsx_write.nim` (77/77: W1 cells, W2 extras, W3 styles,
+## W4f rich text
+
+- Rich runs survive open-edit for shared-string and inline-string
+  cells (per-run `rPr` fonts re-emit, theme/indexed colors stay raw
+  specs). Plain entries stay plain; single unformatted runs normalize
+  to plain SST entries. Phonetic (`rPh`) runs are not preserved.
+- `setCellRichText(doc, sheet, ref, runs)` authors rich cells from
+  reader-model `XlsxRichRun`s (cumulative 32767 UTF-16 truncation).
+- Reader fix bundled: `siText` and rich-run parsing now follow
+  document order for mixed `<t>`/`<r>` entries instead of hoisting
+  direct `<t>` runs first.
+
+See `tests/t_xlsx_write.nim` (80/80: W1 cells, W2 extras, W3 styles,
 W4 built-file edits, LibreOffice round-trip with byte-exact theme,
 error/shared-formula fidelity, calcChain drop, chartsheet refusal,
 W3+ P0/P1 fidelity and styles depth, P2a struct carry, P2b print,
 P2c sheet extras, P2d package graph, P3 edit ops, W4a chartsheets,
-W4b array formulas, W4c tables, W4d pictures, W4e comments).
+W4b array formulas, W4c tables, W4d pictures, W4e comments,
+W4f rich text).

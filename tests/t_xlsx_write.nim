@@ -1772,6 +1772,90 @@ suite "xlsx writer W4e comments":
     let sheetXml = bytesToStr(arch.readEntry("xl/worksheets/sheet1.xml"))
     check "<legacyDrawing r:id=\"rIdV1\"/>" in sheetXml
 
+suite "xlsx writer W4f rich text":
+  test "setCellRichText authors runs that round-trip":
+    let red = Color(r: 1.0, g: 0.0, b: 0.0, a: 1.0, format: cfHex,
+      valid: true)
+    var doc = newXlsxDoc()
+    doc.setCellRichText("Sheet1", "A1", @[
+      XlsxRichRun(text: "Hello "),
+      XlsxRichRun(text: "World", hasFont: true,
+        font: XlsxFont(name: "Calibri", size: 14.0, bold: true,
+          color: red, colorSpec: rgbColorSpec("FFFF0000"))),
+      XlsxRichRun(text: " again", hasFont: true,
+        font: XlsxFont(italic: true))])
+    expect XlsxError:
+      doc.setCellRichText("Sheet1", "A2", @[])
+    expect XlsxError:
+      doc.setCellRichText("Sheet1", "A2", @[XlsxRichRun(text: "")])
+    let img = doc.saveXlsxBytes()
+    let arch = openZipBytes(img)
+    let sst = bytesToStr(arch.readEntry("xl/sharedStrings.xml"))
+    check "<rPr>" in sst
+    check "<b/>" in sst
+    check "FFFF0000" in sst
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    check f.getCellValue("Sheet1", "A1") == "Hello World again"
+    let runs = f.getCellRichText("Sheet1", "A1")
+    check runs.len == 3
+    check runs[0].text == "Hello "
+    check not runs[0].hasFont
+    check runs[1].text == "World"
+    check runs[1].font.bold
+    check runs[1].font.size == 14.0
+    let c = runs[1].font.color.toRgb()
+    check (c.r, c.g, c.b) == (255, 0, 0)
+    check runs[2].font.italic
+
+  test "rich shared and inline runs survive open-edit":
+    var doc = openXlsxForEdit("tests/fixtures/xlsx/richtext_basic.xlsx")
+    doc.setCellStr("Sheet1", "Z9", "edited")
+    let img = doc.saveXlsxBytes()
+    let f = openXlsxBytes(img)
+    defer: f.closeXlsx()
+    let runs = f.getCellRichText("Sheet1", "A1")
+    check runs.len == 3
+    check runs[0].text == "plain"
+    check not runs[0].hasFont
+    check runs[1].text == "Bold"
+    check runs[1].font.bold
+    check runs[1].font.size == 14.0
+    check runs[1].font.name == "Calibri"
+    let c = runs[1].font.color.toRgb()
+    check (c.r, c.g, c.b) == (255, 0, 0)
+    check runs[2].text == "super"
+    check runs[2].font.italic
+    check runs[2].font.vertAlign == "superscript"
+    check f.getCellValue("Sheet1", "A1") == "plainBoldsuper"
+    let extras = f.getCellRichText("Sheet1", "A4")
+    check extras.len == 1
+    check extras[0].font.underline == "single"
+    check extras[0].font.charset == 134
+    check extras[0].font.family == 2
+    check extras[0].font.scheme == "minor"
+    check extras[0].font.outline and extras[0].font.shadow
+    check extras[0].font.condense and extras[0].font.extend
+    let inl = f.getCellRichText("Sheet1", "B5")
+    check inl.len == 2
+    check inl[0].text == "Inline bold"
+    check inl[0].font.bold
+    check inl[0].font.size == 12.0
+    check inl[1].text == " tail"
+    check f.getCellValue("Sheet1", "B5") == "Inline bold tail"
+    check f.getCellValue("Sheet1", "Z9") == "edited"
+
+  test "theme run color specs survive open-edit":
+    var doc = openXlsxForEdit("tests/fixtures/xlsx/richtext_colortheme.xlsx")
+    let f = openXlsxBytes(doc.saveXlsxBytes())
+    defer: f.closeXlsx()
+    let run = f.getCellRichText("Sheet1", "A1")[0]
+    check run.font.colorSpec.kind == "theme"
+    check run.font.colorSpec.theme == 4
+    check run.font.colorSpec.tint == 0.5
+    let c = run.font.color.toRgb()
+    check (c.r, c.g, c.b) == (0xA2, 0xB8, 0xE2)
+
 suite "xlsx writer sheet extras":
   test "merges round-trip with anchor values":
     var doc = newXlsxDoc()

@@ -69,20 +69,29 @@ proc parseRPr(f: XlsxFile, rpr: XmlNode): tuple[hasFont: bool,
     except ValueError:
       raise newException(XlsxError,
         "bad family in rich text: " & optAttr(fam, "val"))
-  ft.color = resolveColor(f, firstChildL(rpr, "color"))
+  let colorNode = firstChildL(rpr, "color")
+  ft.color = resolveColor(f, colorNode)
+  ft.colorSpec = parseColorSpec(colorNode)
   (true, ft)
 
 proc richRunsOf(f: XlsxFile, si: XmlNode): seq[XlsxRichRun] =
-  ## Runs of one shared-string `si` or inline `is` element: direct
-  ## `<t>` first (excelize `getCellRichText` order), then each `<r>`.
-  if si == nil: return @[]
-  for t in childElemsL(si, "t"):
-    result.add XlsxRichRun(text: childText(t))
-  for r in childElemsL(si, "r"):
-    let tNode = firstChildL(r, "t")
-    let txt = if tNode != nil: childText(tNode) else: ""
-    let (hasF, ft) = parseRPr(f, firstChildL(r, "rPr"))
-    result.add XlsxRichRun(text: txt, hasFont: hasF, font: ft)
+  ## Runs of one shared-string `si` or inline `is` element in document
+  ## order: direct `<t>` children are plain runs, `<r>` children carry
+  ## their `rPr` font. (Preserving order matters for mixed entries
+  ## the writer emits with bare `<t>` segments between runs.)
+  if si == nil or si.kind != xnElement: return @[]
+  for child in si.children:
+    if child.kind != xnElement: continue
+    case localName(child.tag)
+    of "t":
+      result.add XlsxRichRun(text: childText(child))
+    of "r":
+      let tNode = firstChildL(child, "t")
+      let txt = if tNode != nil: childText(tNode) else: ""
+      let (hasF, ft) = parseRPr(f, firstChildL(child, "rPr"))
+      result.add XlsxRichRun(text: txt, hasFont: hasF, font: ft)
+    else:
+      discard
 
 proc getCellRichText*(f: XlsxFile, sheet, cellRef: string): seq[
     XlsxRichRun] =
